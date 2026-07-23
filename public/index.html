@@ -1,0 +1,133 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>PitchIQ — FPL Squad Intelligence</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Archivo:ital,wdth,wght@0,62..125,100..900;1,62..125,100..900&family=Spline+Sans+Mono:wght@300..700&display=swap" rel="stylesheet">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' rx='20' fill='%230b0f0c'/><circle cx='50' cy='50' r='26' fill='none' stroke='%23d4ff3f' stroke-width='8'/><line x1='50' y1='8' x2='50' y2='92' stroke='%23d4ff3f' stroke-width='8'/></svg>">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+
+<div class="grain" aria-hidden="true"></div>
+
+<header class="masthead">
+  <div class="brand">
+    <div class="brand-mark" aria-hidden="true"></div>
+    <div class="brand-word">
+      <h1>PITCH<span>IQ</span></h1>
+      <p class="brand-sub">Fantasy Premier League · Squad Intelligence</p>
+    </div>
+  </div>
+  <div class="season-chip" id="seasonChip">—</div>
+</header>
+
+<section class="controls" id="controls">
+  <div class="ctrl">
+    <label for="gwFrom">Gameweek</label>
+    <select id="gwFrom"></select>
+  </div>
+  <div class="ctrl">
+    <label for="horizon">Horizon</label>
+    <select id="horizon">
+      <option value="1">This GW only</option>
+      <option value="3" selected>Next 3 GWs</option>
+      <option value="6">Next 6 GWs</option>
+    </select>
+  </div>
+  <div class="ctrl">
+    <label for="budget">Budget (£m)</label>
+    <input id="budget" type="number" value="100" min="80" max="120" step="0.5">
+  </div>
+  <div class="ctrl ctrl-toggle">
+    <label for="fitOnly">Fully fit only</label>
+    <button id="fitOnly" class="toggle on" role="switch" aria-checked="true"><span></span></button>
+  </div>
+  <button id="rebuild" class="cta">⟳ Rebuild squad</button>
+</section>
+
+<nav class="tabs" role="tablist">
+  <button class="tab active" data-tab="squad" role="tab">Optimal XV</button>
+  <button class="tab" data-tab="players" role="tab">Player Rankings</button>
+  <button class="tab" data-tab="captains" role="tab">Captaincy</button>
+  <button class="tab" data-tab="fixtures" role="tab">Fixture Ticker</button>
+</nav>
+
+<main>
+  <div id="loading" class="loading">
+    <div class="spinner"></div>
+    <p id="loadingMsg">Pulling live FPL data…</p>
+  </div>
+
+  <!-- ============ SQUAD ============ -->
+  <section id="tab-squad" class="tabpane active">
+    <div class="squad-layout">
+      <div class="pitch-wrap">
+        <div class="pitch" id="pitch"></div>
+        <div class="bench" id="bench"></div>
+      </div>
+      <aside class="squad-side">
+        <div class="stat-tiles" id="squadStats"></div>
+        <div class="side-card">
+          <h3>Model notes</h3>
+          <ul class="notes" id="modelNotes"></ul>
+        </div>
+      </aside>
+    </div>
+  </section>
+
+  <!-- ============ PLAYERS ============ -->
+  <section id="tab-players" class="tabpane">
+    <div class="table-controls">
+      <input id="playerSearch" type="search" placeholder="Search player or team…">
+      <div class="pos-filter" id="posFilter">
+        <button class="pf active" data-pos="0">All</button>
+        <button class="pf" data-pos="1">GK</button>
+        <button class="pf" data-pos="2">DEF</button>
+        <button class="pf" data-pos="3">MID</button>
+        <button class="pf" data-pos="4">FWD</button>
+      </div>
+      <label class="maxprice">Max £<input id="maxPrice" type="number" value="15.5" min="3.5" max="16" step="0.5"></label>
+    </div>
+    <div class="table-scroll">
+      <table class="ptable" id="playerTable">
+        <thead>
+          <tr>
+            <th>#</th><th class="left">Player</th><th>Pos</th><th>£m</th>
+            <th class="sortable" data-k="proj">Proj pts ▾</th>
+            <th class="sortable" data-k="perGw">Per GW</th>
+            <th class="sortable" data-k="ppg">PPG '25/26</th>
+            <th class="sortable" data-k="xgi90">xGI/90</th>
+            <th class="sortable" data-k="own">Owned %</th>
+            <th>Next fixtures</th>
+          </tr>
+        </thead>
+        <tbody id="playerRows"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- ============ CAPTAINS ============ -->
+  <section id="tab-captains" class="tabpane">
+    <div class="cap-list" id="capList"></div>
+  </section>
+
+  <!-- ============ FIXTURES ============ -->
+  <section id="tab-fixtures" class="tabpane">
+    <p class="fix-hint">Fixture Difficulty Rating over the selected horizon — sorted easiest first. Target attackers from green rows, defenders from teams facing green.</p>
+    <div class="table-scroll">
+      <table class="ftable" id="fixTable"></table>
+    </div>
+  </section>
+</main>
+
+<footer class="foot">
+  <p>Data: official Fantasy Premier League API · model blends last-season xG/xA, form, minutes security &amp; fixture difficulty · not affiliated with the Premier League</p>
+</footer>
+
+<script src="app.js"></script>
+</body>
+</html>
