@@ -18,6 +18,13 @@
    afterwards) + greedy value seeds → multi-restart simulated annealing with
    single swaps, double swaps and ruin-and-recreate moves → deterministic
    full-neighbourhood polish until no single swap improves the squad.
+
+   The search is deterministic: the "randomness" comes from a seeded PRNG, so
+   the same data and settings always produce the same squad. It is also
+   incumbent-aware — pass the squad you already own and it becomes a seed, and
+   the result only replaces it when the gain clears a hysteresis threshold.
+   Between them, opening the app twice never reshuffles your team over a
+   fraction of a point of search noise.
    ========================================================================== */
 
 'use strict';
@@ -45,6 +52,18 @@ const Optimizer = (() => {
   // punished when playing safe, rewarded when chasing a rank climb.
   const cfg = { stack: 0 };
   const teamCount = new Int8Array(64);
+
+  /* ---------------- deterministic randomness ----------------
+     mulberry32: same seed → same stream → same squad, every single load. */
+  let rngState = 1;
+  function seedRng(seed) { rngState = (seed >>> 0) || 1; }
+  function rnd() {
+    rngState |= 0; rngState = (rngState + 0x6D2B79F5) | 0;
+    let t = Math.imul(rngState ^ (rngState >>> 15), 1 | rngState);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  }
+  const rndInt = (n) => Math.floor(rnd() * n) % n;
 
   /* ---------------- candidate preparation ---------------- */
   function prepare(opts) {
@@ -103,9 +122,9 @@ const Optimizer = (() => {
   /* ---------------- objective ----------------
      Scratch arrays are module-level so the hot loop never allocates. */
   const buf = {
-    ev: [new Float64Array(5), new Float64Array(5), new Float64Array(5), new Float64Array(5), new Float64Array(5)],
     pl: [[], [], [], [], []],
     pre: [new Float64Array(6), new Float64Array(6), new Float64Array(6), new Float64Array(6), new Float64Array(6)],
+    bench: new Array(8),
   };
 
   function evaluate(squad, G, detail) {
@@ -165,16 +184,24 @@ const Optimizer = (() => {
       for (let i = 0; i < bm; i++) misses += (1 - buf.pl[3][i].pPlay) * MISS_DAMP;
       for (let i = 0; i < bf; i++) misses += (1 - buf.pl[4][i].pPlay) * MISS_DAMP;
 
-      const benchOut = [];
-      for (let i = bd; i < nd; i++) benchOut.push(buf.pl[2][i]);
-      for (let i = bm; i < nm; i++) benchOut.push(buf.pl[3][i]);
-      for (let i = bf; i < nf; i++) benchOut.push(buf.pl[4][i]);
-      benchOut.sort((a, b) => b.ev[g] - a.ev[g]);
+      // bench, best first — insertion-sorted into a reused buffer so the hot
+      // loop stays allocation-free
+      const benchOut = buf.bench;
+      let bn = 0;
+      const pushBench = (c) => {
+        let j = bn++;
+        const v = c.ev[g];
+        while (j > 0 && benchOut[j - 1].ev[g] < v) { benchOut[j] = benchOut[j - 1]; j--; }
+        benchOut[j] = c;
+      };
+      for (let i = bd; i < nd; i++) pushBench(buf.pl[2][i]);
+      for (let i = bm; i < nm; i++) pushBench(buf.pl[3][i]);
+      for (let i = bf; i < nf; i++) pushBench(buf.pl[4][i]);
 
       // P(at least j outfield no-shows) ≈ Poisson tail of the expected count
       let benchVal = 0, benchMu = 0;
       let cum = Math.exp(-misses), term = cum;
-      for (let j = 0; j < benchOut.length; j++) {
+      for (let j = 0; j < bn; j++) {
         const pAtLeast = Math.min(Math.max(1 - cum, 0), 1);
         benchVal += benchOut[j].ev[g] * pAtLeast;
         benchMu += benchOut[j].mu[g] * pAtLeast;
@@ -206,11 +233,11 @@ const Optimizer = (() => {
         const capMu = cap.mu[g] + (1 - cap.pPlay) * (vice ? vice.mu[g] : 0);
         plan.push({
           gw: g, xi,
-          bench: [benchGk, ...benchOut].filter(Boolean),
+          bench: [benchGk, ...benchOut.slice(0, bn)].filter(Boolean),
           formation: `${bd}-${bm}-${bf}`,
           captain: cap, vice,
           xiPts: xiMu, capExtra: capMu, benchVal: benchMu,
-          benchFull: benchOut.reduce((s, c) => s + c.mu[g], 0) + (benchGk ? benchGk.mu[g] : 0),
+          benchFull: benchOut.slice(0, bn).reduce((s, c) => s + c.mu[g], 0) + (benchGk ? benchGk.mu[g] : 0),
           expected: xiMu + capMu,
           misses,
         });
@@ -388,7 +415,7 @@ const Optimizer = (() => {
       for (const c of byPos[pos]) {
         if (taken.has(c)) continue;
         if ((clubs.get(c.team) || 0) >= MAX_PER_CLUB) continue;
-        if (jitter && Math.random() < 0.3) continue;
+        if (jitter && rnd() < 0.3) continue;
         need[pos]--;
         const rest = cheapestRest(need, new Set([...taken, c]));
         need[pos]++;
@@ -442,26 +469,26 @@ const Optimizer = (() => {
       const T = 2.2 * Math.pow(1 - it / iters, 1.6) + 0.03;
       let next;
 
-      const r = Math.random();
+      const r = rnd();
       if (r < 0.55) {
         // single swap
         next = squad.slice();
-        const i = Math.floor(Math.random() * SQUAD_SIZE);
+        const i = rndInt(SQUAD_SIZE);
         if (next[i].locked) continue;
         const list = byPos[next[i].pos];
-        const inc = list[Math.floor(Math.random() * list.length)];
+        const inc = list[rndInt(list.length)];
         if (squad.includes(inc)) continue;
         next[i] = inc;
       } else if (r < 0.88) {
         // double swap — lets the search fund an upgrade by downgrading elsewhere
         next = squad.slice();
-        const i = Math.floor(Math.random() * SQUAD_SIZE);
-        let j = Math.floor(Math.random() * SQUAD_SIZE);
+        const i = rndInt(SQUAD_SIZE);
+        let j = rndInt(SQUAD_SIZE);
         if (i === j) j = (j + 1) % SQUAD_SIZE;
         if (next[i].locked || next[j].locked) continue;
         const li = byPos[next[i].pos], lj = byPos[next[j].pos];
-        const a = li[Math.floor(Math.random() * li.length)];
-        const b = lj[Math.floor(Math.random() * lj.length)];
+        const a = li[rndInt(li.length)];
+        const b = lj[rndInt(lj.length)];
         if (a === b || squad.includes(a) || squad.includes(b)) continue;
         next[i] = a; next[j] = b;
       } else {
@@ -469,7 +496,7 @@ const Optimizer = (() => {
         next = squad.slice();
         const drop = [];
         for (let k = 0; k < 3; k++) {
-          const i = Math.floor(Math.random() * SQUAD_SIZE);
+          const i = rndInt(SQUAD_SIZE);
           if (next[i].locked || drop.includes(i)) continue;
           drop.push(i);
         }
@@ -490,7 +517,7 @@ const Optimizer = (() => {
           if (!opts.length) { ok = false; break; }
           // sample from the top of the value distribution rather than the very best
           const ranked = opts.sort((a, b) => b.evSum - a.evSum).slice(0, 12);
-          const pickC = ranked[Math.floor(Math.random() * ranked.length)];
+          const pickC = ranked[rndInt(ranked.length)];
           next[i] = pickC;
           kept.push(pickC);
           spare -= pickC.cost;
@@ -502,7 +529,7 @@ const Optimizer = (() => {
       if (!feasible(next, budget)) continue;
       const ns = evaluate(next, G);
       const d = ns - score;
-      if (d > 0 || Math.random() < Math.exp(d / T)) {
+      if (d > 0 || rnd() < Math.exp(d / T)) {
         squad = next; score = ns;
         if (ns > bestScore) { best = squad.slice(); bestScore = ns; }
       }
@@ -514,9 +541,25 @@ const Optimizer = (() => {
   function optimize(opts) {
     const { pool, G } = prepare(opts);
     cfg.stack = (RISK[opts.risk] || RISK.balanced).stack;
+    seedRng(opts.seed || 1);
     const budget = Math.round(opts.budget * 10);
-    const locks = opts.locks || new Set();
     const locked = pool.filter((c) => c.locked);
+
+    // the squad you already have, if it is still legal under today's prices,
+    // quotas and club limits — it seeds the search and gets right of first refusal
+    const incumbent = buildIncumbent(opts.incumbent, pool, budget);
+
+    // Nothing has changed that could move the squad, so don't search at all —
+    // just re-plan the saved 15 against the fresh projections. This is the
+    // startup path, and it costs microseconds instead of a quarter second.
+    if (incumbent && opts.planOnly) {
+      const det = evaluate(incumbent, G, true);
+      if (det) {
+        const out = finish(incumbent, det, evaluate(incumbent, G), pool, opts, incumbent, true);
+        out.replanned = true;      // re-planned, not re-searched
+        return out;
+      }
+    }
 
     // locks must themselves be legal
     const lockCost = costOf(locked);
@@ -525,6 +568,7 @@ const Optimizer = (() => {
       return { error: 'Your locked players break the squad rules (quota, budget or 3-per-club).' };
 
     const seeds = [];
+    if (incumbent) seeds.push(incumbent);
     if (!locked.length) {
       // DP seeds: one plain, a couple tilted toward starters so the bench doesn't
       // eat the budget the XI needs
@@ -542,20 +586,42 @@ const Optimizer = (() => {
     }
     if (!seeds.length) return { error: 'No feasible squad — raise the budget, relax the locks, or allow flagged players.' };
 
-    const iters = Math.round((opts.effort || 1) * (G <= 1 ? 30000 : G <= 3 ? 24000 : 16000));
-    const runs = seeds.slice(0, 6).map((seed) => anneal(seed, pool, budget, G, iters))
+    // Anneal only the most promising basins. Seeds are cheap to score, annealing
+    // is not, and starting from an incumbent or a knapsack seed means the search
+    // begins close enough that four restarts add nothing a polish pass won't.
+    const scored = seeds.map((s) => ({ squad: s, score: evaluate(s, G) })).sort((a, b) => b.score - a.score);
+    const iters = Math.round((opts.effort || 1) * (incumbent ? 9000 : G <= 1 ? 30000 : G <= 3 ? 22000 : 15000));
+    const runs = scored.slice(0, 3).map((s) => anneal(s.squad, pool, budget, G, iters))
       .sort((a, b) => b.score - a.score);
-    // polish the two best basins — annealing lands close, the deterministic
-    // full-neighbourhood sweep is what actually squeezes out the last point
+    // polish the best basins — annealing lands close, the deterministic
+    // full-neighbourhood sweep is what squeezes out the last point
     let finished = null;
-    for (const run of runs.slice(0, 3)) {
+    for (const run of runs.slice(0, 2)) {
       const p = polish(run.squad, pool, budget, G);
       if (!finished || p.score > finished.score) finished = p;
     }
     if (!finished) return { error: 'No feasible squad — raise the budget, relax the locks, or allow flagged players.' };
 
+    // Hysteresis: a squad you already own only gets torn up for a real gain, not
+    // for the last fraction of a point of search noise. Without this, a price
+    // change or a rounding difference reshuffles the team on every load.
+    let kept = false, gap = null;
+    if (incumbent && !opts.forceFresh) {
+      const incScore = evaluate(incumbent, G);
+      const threshold = opts.hysteresis != null ? opts.hysteresis : 0.6 + 0.25 * G;
+      gap = finished.score - incScore;
+      if (gap <= threshold) {
+        finished = { squad: incumbent, score: incScore };
+        kept = true;
+      }
+    }
+
     const det = evaluate(finished.squad, G, true);
     if (!det) return { error: 'No legal starting XI could be formed from the candidate pool.' };
+    return finish(finished.squad, det, finished.score, pool, opts, incumbent, kept, gap);
+  }
+
+  function finish(squadCands, det, score, pool, opts, incumbent, kept, gap) {
     const plan = det.plan.map((row, i) => ({
       ...row,
       gw: opts.gws[i],
@@ -564,9 +630,7 @@ const Optimizer = (() => {
       captain: row.captain.p,
       vice: row.vice ? row.vice.p : null,
     }));
-
-    const squad = finished.squad.map((c) => c.p);
-    const cost = costOf(finished.squad);
+    const squad = squadCands.map((c) => c.p);
 
     // chip windows fall straight out of the per-gameweek plan — triple captain
     // wants the best single captain week, bench boost the fullest bench
@@ -574,16 +638,41 @@ const Optimizer = (() => {
       tripleCaptain: plan.reduce((b, r) => (!b || r.capExtra > b.capExtra ? r : b), null),
       benchBoost: plan.reduce((b, r) => (!b || r.benchFull > b.benchFull ? r : b), null),
     };
-
+    const incumbentIds = incumbent ? new Set(incumbent.map((c) => c.id)) : null;
     return {
-      squad, plan, cost, score: finished.score, chips,
+      squad, plan, chips, kept: !!kept, score,
+      cost: costOf(squadCands),
+      hadIncumbent: !!incumbent,
+      forgoneGain: gap != null ? gap : null,
+      changes: incumbentIds ? squad.filter((p) => !incumbentIds.has(p.id)).length : null,
       poolSize: pool.length,
       totalProjected: plan.reduce((s, r) => s + r.expected, 0),
       benchProjected: plan.reduce((s, r) => s + r.benchVal, 0),
     };
   }
 
-  return { optimize, evaluate, QUOTA, MAX_PER_CLUB, RISK };
+  /* Rebuild a saved squad against today's candidate objects. Returns null the
+     moment it no longer stands up — a player left the league, prices moved it
+     over budget, a lock or exclusion now contradicts it — which is exactly when
+     the squad *should* be re-optimised rather than preserved. */
+  function buildIncumbent(ids, pool, budget) {
+    if (!ids || ids.length !== SQUAD_SIZE) return null;
+    const byId = new Map(pool.map((c) => [c.id, c]));
+    const squad = [];
+    for (const id of ids) {
+      const c = byId.get(id);
+      if (!c) return null;
+      squad.push(c);
+    }
+    if (new Set(ids).size !== SQUAD_SIZE) return null;
+    for (let pos = 1; pos <= 4; pos++)
+      if (squad.filter((c) => c.pos === pos).length !== QUOTA[pos]) return null;
+    if (!feasible(squad, budget)) return null;
+    for (const c of pool) if (c.locked && !squad.includes(c)) return null;
+    return squad;
+  }
+
+  return { optimize, evaluate, buildIncumbent, QUOTA, MAX_PER_CLUB, RISK };
 })();
 
 if (typeof module !== 'undefined') module.exports = Optimizer;

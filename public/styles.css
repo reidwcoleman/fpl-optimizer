@@ -151,6 +151,24 @@ main { padding: 26px 34px 40px; max-width: 1400px; margin: 0 auto; }
 }
 #loadingMsg { font-family: var(--mono); color: var(--ink-dim); font-size: 13px; }
 
+/* ---------- saved-squad state line ---------- */
+.squad-state {
+  display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+  background: var(--panel); border: 1px solid var(--line); border-left: 3px solid var(--lime);
+  border-radius: 12px; padding: 12px 16px; margin-bottom: 14px;
+  font-size: 13px; line-height: 1.5; color: var(--ink-dim);
+}
+.squad-state:empty { display: none; }
+.squad-state b { color: var(--ink); }
+.squad-state .ss-icon { font-size: 13px; }
+.squad-state span:nth-child(2) { flex: 1; min-width: 220px; }
+.ss-btn {
+  background: var(--bg2); border: 1px solid var(--line); color: var(--ink); cursor: pointer;
+  font-family: var(--sans); font-weight: 700; font-size: 12px; padding: 8px 14px; border-radius: 8px;
+  white-space: nowrap;
+}
+.ss-btn:hover { border-color: var(--lime-dim); color: var(--lime); }
+
 /* ---------- gameweek plan strip ---------- */
 .gwstrip { display: flex; gap: 10px; overflow-x: auto; padding-bottom: 16px; }
 .gwcard {

@@ -58,7 +58,11 @@ function fplGet(fplPath) {
 }
 
 function sendJson(res, buf, req, extraHeaders = {}) {
-  const headers = { 'Content-Type': 'application/json; charset=utf-8', ...extraHeaders };
+  const headers = {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'private, max-age=300',   // a reload inside 5 min never re-fetches
+    ...extraHeaders,
+  };
   const wantsGzip = (req.headers['accept-encoding'] || '').includes('gzip');
   if (wantsGzip && buf.length > 4096) {
     zlib.gzip(buf, (err, gz) => {
@@ -200,11 +204,88 @@ function serveHistory(req, res) {
     });
 }
 
+/* ---------------- snapshot ----------------
+   Everything the model needs, in one gzipped request, carrying only the fields
+   it actually reads. bootstrap-static alone is 1.3MB of which the engine uses a
+   fraction; stripping it cuts the transfer and, more importantly, the JSON parse
+   on the client — and makes the payload small enough for the browser to keep a
+   local copy for instant startup. */
+const ELEMENT_FIELDS = [
+  'id', 'first_name', 'second_name', 'web_name', 'element_type', 'team', 'now_cost',
+  'status', 'chance_of_playing_next_round', 'news', 'ep_next', 'form', 'points_per_game',
+  'selected_by_percent', 'total_points', 'minutes', 'starts', 'goals_scored', 'assists',
+  'expected_goals', 'expected_assists', 'expected_goals_conceded', 'clean_sheets',
+  'goals_conceded', 'saves', 'penalties_saved', 'penalties_missed', 'bonus', 'bps',
+  'yellow_cards', 'red_cards', 'defensive_contribution', 'own_goals',
+  'penalties_order', 'corners_and_indirect_freekicks_order', 'direct_freekicks_order',
+  'transfers_in_event', 'transfers_out_event',
+];
+const EVENT_FIELDS = ['id', 'name', 'deadline_time', 'finished', 'is_next', 'is_current', 'is_previous'];
+const TEAM_FIELDS = ['id', 'name', 'short_name', 'code', 'strength_overall_home', 'strength_overall_away'];
+const FIXTURE_FIELDS = ['id', 'event', 'team_h', 'team_a', 'team_h_difficulty', 'team_a_difficulty', 'kickoff_time', 'finished'];
+
+const pick = (obj, fields) => {
+  const out = {};
+  for (const f of fields) out[f] = obj[f];
+  return out;
+};
+
+let snapshotState = { at: 0, body: null, building: null };
+
+async function buildSnapshot() {
+  const [boot, fixtures, history] = await Promise.all([
+    fplGet('/api/bootstrap-static/').then(JSON.parse),
+    fplGet('/api/fixtures/').then(JSON.parse),
+    (historyState.body && Date.now() - historyState.at < HISTORY_TTL_MS
+      ? Promise.resolve(historyState.body)
+      : startHistoryBuild()
+    ).then((b) => JSON.parse(b)).catch(() => null),
+  ]);
+  // a stamp that moves when the picture really changes: the gameweek, prices
+  // and availability. The client uses it to decide whether to re-optimise.
+  const nextEvent = boot.events.find((e) => e.is_next) || boot.events.find((e) => !e.finished) || boot.events[0];
+  let priceSum = 0, flagged = 0;
+  for (const e of boot.elements) {
+    priceSum += e.now_cost;
+    if (e.status !== 'a') flagged++;
+  }
+  return Buffer.from(JSON.stringify({
+    built: Date.now(),
+    stamp: `${nextEvent ? nextEvent.id : 0}:${priceSum}:${flagged}:${boot.elements.length}`,
+    nextEvent: nextEvent ? nextEvent.id : 1,
+    events: boot.events.map((e) => pick(e, EVENT_FIELDS)),
+    teams: boot.teams.map((t) => pick(t, TEAM_FIELDS)),
+    elements: boot.elements.map((e) => pick(e, ELEMENT_FIELDS)),
+    fixtures: fixtures.map((f) => pick(f, FIXTURE_FIELDS)),
+    history: history ? history.players : null,
+  }));
+}
+
+function serveSnapshot(req, res) {
+  if (snapshotState.body && Date.now() - snapshotState.at < CACHE_TTL_MS)
+    return sendJson(res, snapshotState.body, req, { 'X-Cache': 'hit' });
+  if (!snapshotState.building) {
+    snapshotState.building = buildSnapshot()
+      .then((body) => {
+        snapshotState = { at: Date.now(), body, building: null };
+        return body;
+      })
+      .catch((err) => { snapshotState.building = null; throw err; });
+  }
+  snapshotState.building
+    .then((body) => sendJson(res, body, req, { 'X-Cache': 'miss' }))
+    .catch((err) => {
+      res.writeHead(502, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err.message }));
+    });
+}
+
 /* ---------------- http ---------------- */
 http
   .createServer((req, res) => {
     const url = new URL(req.url, `http://localhost:${PORT}`);
 
+    if (url.pathname === '/api/snapshot') return serveSnapshot(req, res);
     if (url.pathname === '/api/history-bulk') return serveHistory(req, res);
     if (url.pathname === '/api/history-progress') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -230,6 +311,15 @@ http
   })
   .listen(PORT, () => {
     console.log(`PitchIQ running → http://localhost:${PORT}`);
-    // warm the history cache in the background so the first page load is fast
-    if (!loadHistoryFromDisk()) startHistoryBuild().catch((err) => console.warn('history warm failed:', err.message));
+    // warm history and the snapshot in the background so the first page load
+    // never waits on the FPL API
+    const disk = loadHistoryFromDisk();
+    if (disk) { historyState.at = disk.at; historyState.body = disk.body; }
+    Promise.resolve(disk ? null : startHistoryBuild())
+      .then(() => buildSnapshot())
+      .then((body) => {
+        snapshotState = { at: Date.now(), body, building: null };
+        console.log(`· snapshot warmed (${(body.length / 1024).toFixed(0)}KB)`);
+      })
+      .catch((err) => console.warn('warm failed:', err.message));
   });

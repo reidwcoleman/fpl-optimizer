@@ -16,7 +16,7 @@ const TEAM_COLORS = {
 };
 
 const S = {
-  boot: null, fixtures: null, history: null,
+  boot: null, fixtures: null, history: null, stamp: null, snapAt: 0,
   teams: new Map(),
   model: null, result: null,
   gwFrom: 1, horizon: 3, budget: 100, fitOnly: true, risk: 'balanced', tilt: 0,
@@ -24,7 +24,44 @@ const S = {
   locks: new Set(), bans: new Set(),
   sortKey: 'proj', sortDir: -1, posFilter: 0, search: '', maxPrice: 15.5, minStart: 0,
   capGw: 0,
+  saved: null,          // the squad we already showed you, from a previous visit
 };
+
+/* =============================================================================
+   Persistence. Two things live in localStorage: the data snapshot, so a revisit
+   paints before the network answers, and the squad itself, so the app shows the
+   same team every time you open it instead of re-rolling the search.
+   ========================================================================== */
+const LS = { snap: 'pitchiq.snapshot.v2', squad: 'pitchiq.squad.v2' };
+const SNAP_MAX_AGE = 6 * 60 * 60 * 1000;
+
+function lsGet(key) {
+  try {
+    const raw = localStorage.getItem(key);
+    return raw ? JSON.parse(raw) : null;
+  } catch { return null; }
+}
+function lsSet(key, value) {
+  try { localStorage.setItem(key, JSON.stringify(value)); return true; }
+  catch { return false; }   // private mode or quota — the app just runs without a cache
+}
+
+// what the squad depends on: change any of it and re-optimising is correct
+const settingsKey = () =>
+  [S.gwFrom, S.horizon, S.budget, S.risk, S.tilt, S.fitOnly,
+    [...S.locks].sort().join('.'), [...S.bans].sort().join('.')].join('|');
+
+function saveSquad(result) {
+  if (!result || result.error) return;
+  S.saved = {
+    ids: result.squad.map((p) => p.id),
+    settingsKey: settingsKey(),
+    stamp: S.stamp,
+    gwFrom: S.gwFrom,
+    savedAt: Date.now(),
+  };
+  lsSet(LS.squad, S.saved);
+}
 
 const $ = (id) => document.getElementById(id);
 const fmt1 = (n) => (Math.round(n * 10) / 10).toFixed(1);
@@ -33,39 +70,38 @@ const pct = (n) => `${Math.round(n * 100)}%`;
 const price = (p) => (p.cost / 10).toFixed(1);
 const byId = (id) => S.model.players.find((p) => p.id === id);
 
-/* ---------------- data load ---------------- */
-async function loadData() {
-  $('loading').classList.add('show');
-  $('loadingMsg').textContent = 'Pulling live FPL data…';
-  const [boot, fixtures] = await Promise.all([
-    fetch('/api/bootstrap-static/').then((r) => r.json()),
-    fetch('/api/fixtures/').then((r) => r.json()),
-  ]);
-  S.boot = boot;
-  S.fixtures = fixtures;
-  for (const t of boot.teams) S.teams.set(t.id, t);
+/* ---------------- data load ----------------
+   One request carries the whole model input (slimmed and gzipped by the server).
+   A copy is kept locally, so a revisit renders from it immediately and the
+   network fetch only matters if the data has actually moved on. */
+function applySnapshot(snap) {
+  S.boot = { events: snap.events, teams: snap.teams, elements: snap.elements };
+  S.fixtures = snap.fixtures;
+  S.history = snap.history ? { players: snap.history } : null;
+  S.stamp = snap.stamp;
+  S.snapAt = snap.built;
+  S.teams = new Map(snap.teams.map((t) => [t.id, t]));
 
-  // multi-season history: worth the wait on a cold cache, instant afterwards
-  $('loadingMsg').textContent = 'Loading multi-season player history…';
-  try {
-    S.history = await fetch('/api/history-bulk').then((r) => (r.ok ? r.json() : null));
-  } catch {
-    S.history = null;
-  }
+  const next = snap.events.find((e) => e.is_next) || snap.events.find((e) => !e.finished) || snap.events[0];
+  const nextId = next ? next.id : 1;
+  if (!S.gwLocked) S.gwFrom = nextId;
 
-  const next = boot.events.find((e) => e.is_next) || boot.events.find((e) => !e.finished) || boot.events[0];
-  S.gwFrom = next ? next.id : 1;
-
-  $('gwFrom').innerHTML = boot.events
+  $('gwFrom').innerHTML = snap.events
     .map((e) => `<option value="${e.id}" ${e.id === S.gwFrom ? 'selected' : ''}>GW ${e.id}${e.is_next ? ' (next)' : ''}</option>`)
     .join('');
 
   const y = new Date(next ? next.deadline_time : Date.now()).getFullYear();
-  const preseason = !boot.events.some((e) => e.finished);
-  const seasonLabel = `${y - (next && next.id > 20 ? 1 : 0)}/${String((y % 100) + (next && next.id > 20 ? 0 : 1)).padStart(2, '0')}`;
+  const preseason = !snap.events.some((e) => e.finished);
+  const seasonLabel = `${y - (nextId > 20 ? 1 : 0)}/${String((y % 100) + (nextId > 20 ? 0 : 1)).padStart(2, '0')}`;
   $('seasonChip').textContent =
-    `${seasonLabel} · ${preseason ? 'pre-season' : 'GW ' + S.gwFrom + ' next'} · ${boot.elements.length} players · ${S.history ? 'multi-season' : 'single-season'} model`;
-  $('loading').classList.remove('show');
+    `${seasonLabel} · ${preseason ? 'pre-season' : 'GW ' + nextId + ' next'} · ${snap.elements.length} players · ${S.history ? 'multi-season' : 'single-season'} model`;
+}
+
+function fetchSnapshot() {
+  return fetch('/api/snapshot').then((r) => {
+    if (!r.ok) throw new Error(`snapshot ${r.status}`);
+    return r.json();
+  });
 }
 
 /* ---------------- small render helpers ---------------- */
@@ -154,7 +190,43 @@ function renderSquad() {
 
   renderNotes(row);
   renderGwStrip();
+  renderSquadState();
   wirePlayerCards();
+}
+
+/* Says plainly whether this is the team you already had, and why. */
+function renderSquadState() {
+  const r = S.result;
+  const el = $('squadState');
+  if (!r || r.error) { el.innerHTML = ''; return; }
+  const savedWhen = S.saved && S.saved.savedAt
+    ? new Date(S.saved.savedAt).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })
+    : null;
+
+  let icon = '◆', text;
+  if (r.kept) {
+    icon = '🔒';
+    const gain = r.forgoneGain;
+    text = `<b>Your saved squad</b> — same 15 as last time${savedWhen ? `, first built ${savedWhen}` : ''}.` +
+      (r.replanned
+        ? ` Nothing has changed that could move it, so it was re-planned against today's numbers rather than re-picked.`
+        : gain != null && gain > 0.01
+          ? ` The best alternative the search found is only <b>+${fmt1(gain)} pts</b> better, which isn't worth tearing the team up for.`
+          : ` The search found nothing better.`);
+  } else if (r.hadIncumbent && r.fresh) {
+    text = r.changes === 0
+      ? `<b>Fresh search run</b> — it landed on the same 15 you already had.`
+      : `<b>Fresh search run</b> — ${r.changes} change${r.changes === 1 ? '' : 's'} from your saved team. Saved as your squad.`;
+  } else if (r.hadIncumbent) {
+    text = r.changes === 0
+      ? `<b>Re-optimised</b> — your saved 15 are still the pick under these settings.`
+      : `<b>Squad updated</b> — ${r.changes} change${r.changes === 1 ? '' : 's'} from your saved team, because your settings or the gameweek moved and the gain was worth taking. Saved as your squad.`;
+  } else {
+    text = `<b>New squad built and saved.</b> It stays put on every visit until the gameweek moves on or you change a setting.`;
+  }
+  el.innerHTML = `<span class="ss-icon">${icon}</span><span>${text}</span>
+    <button id="freshBuild" class="ss-btn">Build a fresh squad</button>`;
+  $('freshBuild').addEventListener('click', () => rebuildSquadOnly({ forceFresh: true }));
 }
 
 function renderNotes(row) {
@@ -181,6 +253,7 @@ function renderNotes(row) {
       ? `${excluded} flagged players excluded — switch off "Fully fit only" to include them weighted by chance of playing.`
       : `Flagged players included, weighted by their reported chance of playing.`,
     `Constraints: £${S.budget}m, 2 GK / 5 DEF / 5 MID / 3 FWD, max 3 per club${S.locks.size ? `, ${S.locks.size} locked` : ''}${S.bans.size ? `, ${S.bans.size} excluded` : ''}. ${r.poolSize} candidates searched.`,
+    `The search is deterministic and remembers your squad, so identical inputs always give the identical team. It re-picks only when the gameweek advances, you change a setting, or one of your 15 stops being selectable — and even then it keeps them unless the alternative is clearly better.`,
   ].map((t) => `<li>${t}</li>`).join('');
 }
 
@@ -429,7 +502,7 @@ function renderPinbar() {
     b.addEventListener('click', () => togglePick(b.dataset.act, parseInt(b.dataset.pid, 10))));
   $('pinApply').addEventListener('click', () => {
     document.querySelector('.tab[data-tab="squad"]').click();   // show them what changed
-    rebuildSquadOnly();
+    rebuildSquadOnly({ deliberate: true });
   });
   $('pinClear').addEventListener('click', () => { S.locks.clear(); S.bans.clear(); renderPinbar(); renderPlayers(); });
 }
@@ -459,7 +532,27 @@ function readControls() {
   S.tilt = parseInt($('tilt').value, 10) / 100;
 }
 
-function runOptimizer() {
+// A stable seed: the same settings and gameweek always drive the same search,
+// so the squad doesn't wander between visits. It moves on when the gameweek does.
+function searchSeed() {
+  const str = settingsKey();
+  let h = 2166136261;
+  for (let i = 0; i < str.length; i++) { h ^= str.charCodeAt(i); h = Math.imul(h, 16777619); }
+  return h >>> 0;
+}
+
+/* Re-optimise only when something that could legitimately move the squad has
+   moved: your settings, the gameweek, or a saved player who is no longer
+   selectable. Otherwise re-plan the saved 15 against the fresh projections. */
+function runOptimizer(opts = {}) {
+  const saved = S.saved;
+  const sameSetup = saved && saved.settingsKey === settingsKey();
+  const planOnly = !opts.forceFresh && sameSetup;
+  // When you deliberately change a setting you are asking for a different
+  // answer, so the bar for changing players drops. A passive reload or a new
+  // gameweek keeps the high bar that stops the team wandering on its own.
+  const hysteresis = opts.deliberate ? 0.15 : undefined;
+
   S.result = Optimizer.optimize({
     players: S.model.players,
     gws: S.model.gws,
@@ -469,43 +562,68 @@ function runOptimizer() {
     fitOnly: S.fitOnly,
     locks: S.locks,
     bans: S.bans,
+    seed: searchSeed(),
+    incumbent: saved ? saved.ids : null,
+    planOnly, hysteresis,
+    forceFresh: opts.forceFresh,
   });
   S.planGw = 0;
+  if (!S.result.error) {
+    S.result.fresh = !!opts.forceFresh;
+    saveSquad(S.result);
+  }
 }
 
-function withSpinner(msg, work) {
+// Only curtain the page for work that will actually be felt — re-planning a
+// saved squad finishes in a couple of milliseconds and a spinner flash for that
+// reads as slower than doing nothing.
+function withSpinner(msg, work, heavy = true) {
+  if (!heavy) { work(); return; }
   $('loading').classList.add('show');
   $('loadingMsg').textContent = msg;
   document.querySelectorAll('.tabpane').forEach((el) => el.classList.remove('active'));
-  requestAnimationFrame(() => setTimeout(() => {
+  requestAnimationFrame(() => {
     work();
     $('loading').classList.remove('show');
     document.querySelector('.tab.active').click();
-  }, 30));
-}
-
-function rebuild() {
-  withSpinner('Building distributions for 550+ players & optimising…', () => {
-    readControls();
-    const t0 = performance.now();
-    S.model = Engine.build({
-      boot: S.boot, fixtures: S.fixtures, history: S.history,
-      teams: S.teams, gwFrom: S.gwFrom, horizon: S.horizon,
-    });
-    S.capGw = 0;
-    $('capGw').innerHTML = S.model.gws.map((g, i) => `<option value="${i}">GW ${g}</option>`).join('');
-    runOptimizer();
-    console.log(`PitchIQ · model+optimiser in ${(performance.now() - t0).toFixed(0)}ms`);
-    renderSquad(); renderPlayers(); renderCaptains(); renderFixtures(); renderPinbar();
   });
 }
 
-function rebuildSquadOnly() {
-  withSpinner('Re-optimising squad…', () => {
-    readControls();
-    runOptimizer();
+function buildModel() {
+  S.model = Engine.build({
+    boot: S.boot, fixtures: S.fixtures, history: S.history,
+    teams: S.teams, gwFrom: S.gwFrom, horizon: S.horizon,
+  });
+  S.capGw = 0;
+  $('capGw').innerHTML = S.model.gws.map((g, i) => `<option value="${i}">GW ${g}</option>`).join('');
+}
+
+function renderAll() {
+  renderSquad(); renderPlayers(); renderCaptains(); renderFixtures(); renderPinbar();
+}
+
+// synchronous full pass — used for the first paint, where showing a spinner for
+// a couple of hundred milliseconds is worse than just rendering
+function buildNow(opts = {}) {
+  const t0 = performance.now();
+  readControls();
+  buildModel();
+  runOptimizer(opts);
+  renderAll();
+  console.log(`PitchIQ · model+plan in ${(performance.now() - t0).toFixed(0)}ms${S.result.kept ? ' (kept saved squad)' : ''}`);
+}
+
+function rebuild(opts = {}) {
+  withSpinner(opts.forceFresh ? 'Searching for a new squad…' : 'Rebuilding projections…', () => buildNow(opts));
+}
+
+function rebuildSquadOnly(opts = {}) {
+  readControls();
+  const willSearch = opts.forceFresh || !S.saved || S.saved.settingsKey !== settingsKey();
+  withSpinner(opts.forceFresh ? 'Searching for a new squad…' : 'Re-optimising squad…', () => {
+    runOptimizer(opts);
     renderSquad();
-  });
+  }, willSearch);
 }
 
 function wire() {
@@ -513,18 +631,18 @@ function wire() {
     document.querySelectorAll('.tab').forEach((b) => b.classList.toggle('active', b === btn));
     document.querySelectorAll('.tabpane').forEach((el) => el.classList.toggle('active', el.id === 'tab-' + btn.dataset.tab));
   }));
-  $('rebuild').addEventListener('click', rebuild);
-  $('gwFrom').addEventListener('change', rebuild);
-  $('horizon').addEventListener('change', rebuild);
-  $('risk').addEventListener('change', rebuildSquadOnly);
-  $('tilt').addEventListener('change', rebuildSquadOnly);
-  $('budget').addEventListener('change', rebuildSquadOnly);
+  $('rebuild').addEventListener('click', () => rebuildSquadOnly({ forceFresh: true }));
+  $('gwFrom').addEventListener('change', () => { S.gwLocked = true; rebuild({ deliberate: true }); });
+  $('horizon').addEventListener('change', () => rebuild({ deliberate: true }));
+  $('risk').addEventListener('change', () => rebuildSquadOnly({ deliberate: true }));
+  $('tilt').addEventListener('change', () => rebuildSquadOnly({ deliberate: true }));
+  $('budget').addEventListener('change', () => rebuildSquadOnly({ deliberate: true }));
   $('fitOnly').addEventListener('click', () => {
     const b = $('fitOnly');
     b.classList.toggle('on');
     S.fitOnly = b.classList.contains('on');
     b.setAttribute('aria-checked', S.fitOnly);
-    rebuildSquadOnly();
+    rebuildSquadOnly({ deliberate: true });
   });
   $('capGw').addEventListener('change', (e) => { S.capGw = parseInt(e.target.value, 10); renderCaptains(); });
   $('playerSearch').addEventListener('input', (e) => { S.search = e.target.value; renderPlayers(); });
@@ -551,12 +669,54 @@ function wire() {
 
 (async function main() {
   wire();
+  S.saved = lsGet(LS.squad);
+
+  const cached = lsGet(LS.snap);
+  const cacheUsable = cached && cached.built && Date.now() - cached.built < SNAP_MAX_AGE;
+  let painted = false;
+
+  // 1. paint from the local copy straight away, if we have a fresh-enough one
+  if (cacheUsable) {
+    try {
+      applySnapshot(cached);
+      buildNow();               // fast enough that a spinner would only flicker
+      $('loading').classList.remove('show');
+      document.querySelector('.tab.active').click();
+      painted = true;
+    } catch (err) {
+      console.warn('cached snapshot unusable, refetching', err);
+    }
+  }
+
+  // 2. then go and see whether anything actually changed
   try {
-    await loadData();
-    rebuild();
+    if (!painted) {
+      $('loading').classList.add('show');
+      $('loadingMsg').textContent = 'Pulling live FPL data…';
+    }
+    const snap = await fetchSnapshot();
+    lsSet(LS.snap, snap);
+    if (!painted) {
+      applySnapshot(snap);
+      buildNow();
+      $('loading').classList.remove('show');
+      document.querySelector('.tab.active').click();
+    } else if (snap.stamp !== S.stamp) {
+      // prices, news or the gameweek moved: refresh the numbers in place. The
+      // squad is preserved unless one of its players is no longer selectable.
+      const wasGw = S.gwFrom;
+      applySnapshot(snap);
+      buildNow();
+      document.querySelector('.tab.active').click();
+      console.log(`PitchIQ · data updated${S.gwFrom !== wasGw ? ` (now planning from GW ${S.gwFrom})` : ''}`);
+    }
   } catch (err) {
-    $('loadingMsg').textContent = 'Could not reach the FPL API: ' + err.message;
-    $('loading').classList.add('show');
+    if (!painted) {
+      $('loadingMsg').textContent = 'Could not reach the FPL API: ' + err.message;
+      $('loading').classList.add('show');
+    } else {
+      console.warn('background refresh failed, showing cached data:', err.message);
+    }
     console.error(err);
   }
 })();

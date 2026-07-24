@@ -103,7 +103,46 @@ objective cannot see — two defenders from one club share a single clean sheet.
 Search: exact per-position knapsack DP seeds (club limits repaired afterwards) plus
 randomised greedy seeds → multi-restart simulated annealing with single swaps, double
 swaps and ruin-and-recreate moves → a deterministic full-neighbourhood polish on the
-best basins. Roughly 0.5–0.8s for a 15-man squad over an 8-gameweek horizon.
+best basins. Roughly 250–300ms for a full search, 80–200ms when it starts from a squad
+you already have.
+
+## Your squad stays put
+
+Opening the app twice should not hand you a different team. Two things guarantee it:
+
+- **The search is deterministic.** The "randomness" in the annealer comes from a
+  seeded PRNG, seeded from your settings and the gameweek. Identical inputs give a
+  byte-identical squad, every load.
+- **Your squad is remembered and defended.** The chosen 15 are saved locally and
+  handed back to the optimiser as the incumbent. It only replaces them if the best
+  alternative beats them by a real margin, so a price change or a fraction of a point
+  of search noise never reshuffles the team.
+
+It re-picks when something legitimately changed: the gameweek moved on, you changed a
+setting, or one of your 15 is no longer selectable (left the league, flagged, priced
+out of your budget). A deliberate setting change lowers the bar for swapping players —
+you asked for a different answer — while a passive reload keeps the high bar. When
+nothing has moved at all, the saved squad is simply re-planned against today's
+projections rather than re-searched, which is why the app opens in a few dozen
+milliseconds. "Build a fresh squad" ignores all of that and searches from scratch.
+
+The squad is stable; the *plan* is not. Each gameweek's XI, formation, captain and
+bench order are recomputed from current data every time you open the app, so the plan
+does move as gameweeks finish.
+
+## Speed
+
+| | |
+|---|---|
+| Revisit (local cache + saved squad) | ~60ms to a rendered squad |
+| First visit | ~350ms plus one network round trip |
+| Re-optimise after a settings change | ~250–300ms |
+
+One request (`/api/snapshot`) carries the whole model input, slimmed to the fields the
+engine reads: 604KB raw / 76KB gzipped, down from 1.42MB / 151KB across three requests
+— and about a third of the client-side JSON parse. The browser keeps a copy in
+localStorage and renders from it immediately on a revisit, then revalidates in the
+background and quietly refreshes the numbers if the data stamp moved.
 
 ## Layout
 
@@ -114,8 +153,13 @@ best basins. Roughly 0.5–0.8s for a 15-man squad over an 8-gameweek horizon.
 
 ## Data
 
-`/api/history-bulk` fans out to `element-summary/{id}/` for all ~560 players (12 at a
-time, about 2.5s cold) and returns one compact multi-season payload — ~126KB raw,
-~37KB gzipped — cached in memory and on disk under `.cache/` for 12 hours and warmed
-at startup. It is the only source for the defensive-contribution counts, and for the
-season-by-season history the rate model regresses over.
+`/api/snapshot` is what the app loads: events, teams, slimmed players, fixtures and
+multi-season history in one gzipped response, cached server-side for 10 minutes and
+warmed at startup.
+
+Behind it, `/api/history-bulk` fans out to `element-summary/{id}/` for all ~560 players
+(12 at a time, about 2.5s cold) and returns one compact multi-season payload, cached in
+memory and on disk under `.cache/` for 12 hours. It is the only source for the
+defensive-contribution counts, and for the season-by-season history the rate model
+regresses over. The raw `bootstrap-static` and `fixtures` endpoints are still proxied
+if you want them.
