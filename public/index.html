@@ -35,12 +35,25 @@
     <select id="horizon">
       <option value="1">This GW only</option>
       <option value="3" selected>Next 3 GWs</option>
-      <option value="6">Next 6 GWs</option>
+      <option value="5">Next 5 GWs</option>
+      <option value="8">Next 8 GWs</option>
     </select>
   </div>
   <div class="ctrl">
     <label for="budget">Budget (£m)</label>
     <input id="budget" type="number" value="100" min="80" max="120" step="0.5">
+  </div>
+  <div class="ctrl">
+    <label for="risk">Risk profile</label>
+    <select id="risk">
+      <option value="safe">Safe — protect the floor</option>
+      <option value="balanced" selected>Balanced — max expected</option>
+      <option value="aggressive">Aggressive — chase ceiling</option>
+    </select>
+  </div>
+  <div class="ctrl">
+    <label for="tilt">Template ↔ Differential</label>
+    <input id="tilt" type="range" min="0" max="100" value="0" step="5">
   </div>
   <div class="ctrl ctrl-toggle">
     <label for="fitOnly">Fully fit only</label>
@@ -49,11 +62,13 @@
   <button id="rebuild" class="cta">⟳ Rebuild squad</button>
 </section>
 
+<div class="pinbar" id="pinbar" hidden></div>
+
 <nav class="tabs" role="tablist">
   <button class="tab active" data-tab="squad" role="tab">Optimal XV</button>
   <button class="tab" data-tab="players" role="tab">Player Rankings</button>
   <button class="tab" data-tab="captains" role="tab">Captaincy</button>
-  <button class="tab" data-tab="fixtures" role="tab">Fixture Ticker</button>
+  <button class="tab" data-tab="fixtures" role="tab">Teams &amp; Fixtures</button>
 </nav>
 
 <main>
@@ -64,6 +79,7 @@
 
   <!-- ============ SQUAD ============ -->
   <section id="tab-squad" class="tabpane active">
+    <div class="gwstrip" id="gwStrip"></div>
     <div class="squad-layout">
       <div class="pitch-wrap">
         <div class="pitch" id="pitch"></div>
@@ -71,6 +87,10 @@
       </div>
       <aside class="squad-side">
         <div class="stat-tiles" id="squadStats"></div>
+        <div class="side-card">
+          <h3>Chip windows</h3>
+          <div id="chipHints" class="chips-hint"></div>
+        </div>
         <div class="side-card">
           <h3>Model notes</h3>
           <ul class="notes" id="modelNotes"></ul>
@@ -91,6 +111,7 @@
         <button class="pf" data-pos="4">FWD</button>
       </div>
       <label class="maxprice">Max £<input id="maxPrice" type="number" value="15.5" min="3.5" max="16" step="0.5"></label>
+      <label class="maxprice">Min start %<input id="minStart" type="number" value="0" min="0" max="100" step="5"></label>
     </div>
     <div class="table-scroll">
       <table class="ptable" id="playerTable">
@@ -99,35 +120,55 @@
             <th>#</th><th class="left">Player</th><th>Pos</th><th>£m</th>
             <th class="sortable" data-k="proj">Proj pts ▾</th>
             <th class="sortable" data-k="perGw">Per GW</th>
-            <th class="sortable" data-k="ppg">PPG '25/26</th>
-            <th class="sortable" data-k="xgi90">xGI/90</th>
+            <th class="sortable" data-k="xMins">xMins</th>
+            <th class="sortable" data-k="pStart">Start %</th>
+            <th class="sortable" data-k="ceiling">Ceiling</th>
+            <th class="sortable" data-k="floor">Floor</th>
+            <th class="sortable" data-k="pHaul">Haul %</th>
+            <th class="sortable" data-k="value">Pts / £m</th>
             <th class="sortable" data-k="own">Owned %</th>
             <th>Next fixtures</th>
+            <th>Pick</th>
           </tr>
         </thead>
         <tbody id="playerRows"></tbody>
       </table>
     </div>
+    <p class="fix-hint" id="playerHint"></p>
   </section>
 
   <!-- ============ CAPTAINS ============ -->
   <section id="tab-captains" class="tabpane">
+    <div class="cap-controls">
+      <label for="capGw">Captain for</label>
+      <select id="capGw"></select>
+      <span class="cap-note" id="capNote"></span>
+    </div>
     <div class="cap-list" id="capList"></div>
   </section>
 
   <!-- ============ FIXTURES ============ -->
   <section id="tab-fixtures" class="tabpane">
-    <p class="fix-hint">Fixture Difficulty Rating over the selected horizon — sorted easiest first. Target attackers from green rows, defenders from teams facing green.</p>
+    <p class="fix-hint">Model ratings are expected goals for and against per match, built from the projected minutes of each club's current squad and blended with FPL's own difficulty view. Sorted by the easiest run over the horizon.</p>
     <div class="table-scroll">
       <table class="ftable" id="fixTable"></table>
     </div>
   </section>
 </main>
 
+<!-- ============ PLAYER DRAWER ============ -->
+<div class="drawer-scrim" id="drawerScrim" hidden></div>
+<aside class="drawer" id="drawer" hidden aria-live="polite">
+  <button class="drawer-close" id="drawerClose" aria-label="Close">✕</button>
+  <div id="drawerBody"></div>
+</aside>
+
 <footer class="foot">
-  <p>Data: official Fantasy Premier League API · model blends last-season xG/xA, form, minutes security &amp; fixture difficulty · not affiliated with the Premier League</p>
+  <p>Data: official Fantasy Premier League API · per-fixture points distributions from multi-season xG/xA, defensive-contribution rates, minutes/role modelling and team attack–defence ratings · not affiliated with the Premier League</p>
 </footer>
 
+<script src="engine.js"></script>
+<script src="optimizer.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

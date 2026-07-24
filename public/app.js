@@ -1,28 +1,11 @@
-/* ============================================================
-   PitchIQ — FPL data model + squad optimizer
-   Model: per-player expected points per fixture from
-     - attacking: blended xG/xA per-90 + actual returns per-90
-     - defending: team clean-sheet probability (Poisson on team xGC/90)
-     - keepers: save points + concession penalty
-     - appearance + bonus rates, minutes security, availability flags
-     - fixture difficulty (official FDR) with home/away lean
-     - anchored 40% to points-per-game history so quirky components
-       (defensive contribution, pens won, etc.) are absorbed
-   Optimizer: constraint-aware greedy seed + hill-climb over
-     15-man squads (£budget, 2/5/5/3, max 3 per club), objective =
-     best legal XI + captain double + light bench weight.
-   ============================================================ */
+/* =============================================================================
+   PitchIQ — app shell: data loading, state, rendering
+   Model lives in engine.js, squad selection in optimizer.js.
+   ========================================================================== */
 
 'use strict';
 
 const POS = { 1: 'GK', 2: 'DEF', 3: 'MID', 4: 'FWD' };
-const SQUAD_QUOTA = { 1: 2, 2: 5, 3: 5, 4: 3 };
-const GOAL_PTS = { 1: 10, 2: 6, 3: 5, 4: 4 };
-const CS_PTS = { 1: 4, 2: 4, 3: 1, 4: 0 };
-// FDR → attacking output multiplier / opponent-goals (lambda) multiplier
-const ATK_MULT = { 2: 1.22, 3: 1.0, 4: 0.86, 5: 0.72 };
-const LAMBDA_MULT = { 2: 0.72, 3: 1.0, 4: 1.28, 5: 1.55 };
-const HIST_MULT = { 2: 1.14, 3: 1.0, 4: 0.9, 5: 0.79 };
 
 const TEAM_COLORS = {
   ARS: '#EF0107', AVL: '#67122e', BOU: '#B50E12', BRE: '#e30613', BHA: '#0057B8',
@@ -33,19 +16,27 @@ const TEAM_COLORS = {
 };
 
 const S = {
-  boot: null, fixtures: null,
-  teams: new Map(), players: [],
-  gwFrom: 1, horizon: 3, budget: 100, fitOnly: true,
-  squad: null, sortKey: 'proj', sortDir: -1, posFilter: 0, search: '', maxPrice: 15.5,
+  boot: null, fixtures: null, history: null,
+  teams: new Map(),
+  model: null, result: null,
+  gwFrom: 1, horizon: 3, budget: 100, fitOnly: true, risk: 'balanced', tilt: 0,
+  planGw: 0,
+  locks: new Set(), bans: new Set(),
+  sortKey: 'proj', sortDir: -1, posFilter: 0, search: '', maxPrice: 15.5, minStart: 0,
+  capGw: 0,
 };
 
 const $ = (id) => document.getElementById(id);
 const fmt1 = (n) => (Math.round(n * 10) / 10).toFixed(1);
-const price = (p) => ((p.cost ?? p.now_cost) / 10).toFixed(1);
+const fmt2 = (n) => (Math.round(n * 100) / 100).toFixed(2);
+const pct = (n) => `${Math.round(n * 100)}%`;
+const price = (p) => (p.cost / 10).toFixed(1);
+const byId = (id) => S.model.players.find((p) => p.id === id);
 
 /* ---------------- data load ---------------- */
 async function loadData() {
   $('loading').classList.add('show');
+  $('loadingMsg').textContent = 'Pulling live FPL data…';
   const [boot, fixtures] = await Promise.all([
     fetch('/api/bootstrap-static/').then((r) => r.json()),
     fetch('/api/fixtures/').then((r) => r.json()),
@@ -54,397 +45,247 @@ async function loadData() {
   S.fixtures = fixtures;
   for (const t of boot.teams) S.teams.set(t.id, t);
 
+  // multi-season history: worth the wait on a cold cache, instant afterwards
+  $('loadingMsg').textContent = 'Loading multi-season player history…';
+  try {
+    S.history = await fetch('/api/history-bulk').then((r) => (r.ok ? r.json() : null));
+  } catch {
+    S.history = null;
+  }
+
   const next = boot.events.find((e) => e.is_next) || boot.events.find((e) => !e.finished) || boot.events[0];
   S.gwFrom = next ? next.id : 1;
 
-  const sel = $('gwFrom');
-  sel.innerHTML = boot.events
+  $('gwFrom').innerHTML = boot.events
     .map((e) => `<option value="${e.id}" ${e.id === S.gwFrom ? 'selected' : ''}>GW ${e.id}${e.is_next ? ' (next)' : ''}</option>`)
     .join('');
 
   const y = new Date(next ? next.deadline_time : Date.now()).getFullYear();
   const preseason = !boot.events.some((e) => e.finished);
-  $('seasonChip').textContent = `${y - (next && next.id > 20 ? 1 : 0)}/${String((y % 100) + (next && next.id > 20 ? 0 : 1)).padStart(2, '0')} · ${preseason ? 'pre-season' : 'GW ' + S.gwFrom + ' next'} · ${boot.elements.length} players tracked`;
+  const seasonLabel = `${y - (next && next.id > 20 ? 1 : 0)}/${String((y % 100) + (next && next.id > 20 ? 0 : 1)).padStart(2, '0')}`;
+  $('seasonChip').textContent =
+    `${seasonLabel} · ${preseason ? 'pre-season' : 'GW ' + S.gwFrom + ' next'} · ${boot.elements.length} players · ${S.history ? 'multi-season' : 'single-season'} model`;
   $('loading').classList.remove('show');
 }
 
-/* ---------------- fixture helpers ---------------- */
-// fixtures for a team in one GW → [{opp, home, diff}]
-function teamFixtures(teamId, gw) {
-  const out = [];
-  for (const f of S.fixtures) {
-    if (f.event !== gw) continue;
-    if (f.team_h === teamId) out.push({ opp: f.team_a, home: true, diff: f.team_h_difficulty || 3 });
-    else if (f.team_a === teamId) out.push({ opp: f.team_h, home: false, diff: f.team_a_difficulty || 3 });
-  }
-  return out;
-}
-function horizonFixtures(teamId) {
-  const out = [];
-  for (let gw = S.gwFrom; gw < S.gwFrom + S.horizon && gw <= 38; gw++) out.push(...teamFixtures(teamId, gw));
-  return out;
-}
-
-/* ---------------- projection model ---------------- */
-function buildModel() {
-  const els = S.boot.elements;
-
-  // team xGC/90 estimated from that team's keepers' on-pitch xGC
-  const teamXgc90 = new Map();
-  for (const t of S.teams.keys()) {
-    let xgc = 0, mins = 0;
-    for (const p of els) {
-      if (p.team !== t || p.element_type !== 1) continue;
-      xgc += parseFloat(p.expected_goals_conceded) || 0;
-      mins += p.minutes;
-    }
-    teamXgc90.set(t, mins > 900 ? (xgc / mins) * 90 : 1.45); // league-avg fallback
-  }
-
-  S.players = els.map((p) => {
-    const mins = p.minutes;
-    const per90 = (v) => (mins >= 400 ? ((parseFloat(v) || 0) / mins) * 90 : 0);
-    const ppg = parseFloat(p.points_per_game) || 0;
-    const form = parseFloat(p.form) || 0;
-    const epNext = parseFloat(p.ep_next) || 0;
-
-    // availability
-    let avail = 1;
-    if (p.chance_of_playing_next_round != null) avail = p.chance_of_playing_next_round / 100;
-    if (p.status === 'i' || p.status === 's' || p.status === 'u' || p.status === 'n') avail = Math.min(avail, 0.15);
-    const flagged = p.status !== 'a';
-
-    // minutes security from last season's load
-    const expMins = Math.min(mins / 38, 92);
-    const pPlay = Math.min(expMins / 30, 1);
-    const p60 = Math.min(expMins / 74, 1);
-    const minShare = Math.min(expMins / 90, 1);
-
-    // attacking per-90: blend expected with actual
-    const xg90 = per90(p.expected_goals), xa90 = per90(p.expected_assists);
-    const g90 = mins >= 400 ? (p.goals_scored / mins) * 90 : 0;
-    const a90 = mins >= 400 ? (p.assists / mins) * 90 : 0;
-    const goals90 = 0.65 * xg90 + 0.35 * g90;
-    const assists90 = 0.65 * xa90 + 0.35 * a90;
-    const attack90 = GOAL_PTS[p.element_type] * goals90 + 3 * assists90;
-
-    const bonus90 = mins >= 400 ? (p.bonus / mins) * 90 : 0;
-    const saves90 = p.element_type === 1 && mins >= 400 ? (p.saves / mins) * 90 : 0;
-    const lambda0 = teamXgc90.get(p.team) || 1.45;
-
-    const perFixture = (fx) => {
-      const homeLean = fx.home ? 1.05 : 0.95;
-      const atk = attack90 * minShare * ATK_MULT[fx.diff] * homeLean;
-      const lambda = lambda0 * LAMBDA_MULT[fx.diff] * (fx.home ? 0.92 : 1.08);
-      const cs = CS_PTS[p.element_type] * Math.exp(-lambda) * p60;
-      let keeper = 0;
-      if (p.element_type === 1) keeper = (saves90 / 3) * minShare - (lambda / 2) * minShare;
-      const concede = p.element_type === 2 ? -(lambda / 2) * 0.5 * minShare : 0;
-      const appear = pPlay * 1 + p60 * 1;
-      const component = appear + atk + cs + keeper + concede + bonus90 * minShare;
-      // history anchor absorbs everything the components miss (DC pts, pens, saves bonuses…)
-      const histBase = mins >= 700 ? ppg : Math.max(ppg, epNext);
-      const hist = histBase * HIST_MULT[fx.diff] * homeLean * Math.max(pPlay, 0.3);
-      // in-season: let recent form pull the anchor
-      const anchor = form > 0 ? 0.6 * hist + 0.4 * form * HIST_MULT[fx.diff] : hist;
-      let pts = 0.58 * component + 0.42 * anchor;
-      // thin data (new signings / promoted-club players): trust FPL's ep_next
-      if (mins < 700) pts = 0.35 * pts + 0.65 * epNext * HIST_MULT[fx.diff];
-      return Math.max(pts * avail, 0);
-    };
-
-    const fixtures = horizonFixtures(p.team);
-    const proj = fixtures.reduce((s, fx) => s + perFixture(fx), 0);
-    const gwCount = Math.max(S.horizon, 1);
-
-    return {
-      id: p.id, raw: p,
-      name: p.web_name, pos: p.element_type, team: p.team,
-      teamShort: S.teams.get(p.team).short_name,
-      cost: p.now_cost,
-      proj, perGw: proj / gwCount,
-      ppg, xgi90: mins >= 400 ? per90(p.expected_goal_involvements) : 0,
-      own: parseFloat(p.selected_by_percent) || 0,
-      avail, flagged, mins,
-      fixtures,
-    };
-  });
-  S.players.sort((a, b) => b.proj - a.proj);
-}
-
-/* ---------------- optimizer ---------------- */
-function candidatePool() {
-  const ok = (p) => (S.fitOnly ? !p.flagged : p.avail > 0.5);
-  const pool = [];
-  for (let pos = 1; pos <= 4; pos++) {
-    const byPos = S.players.filter((p) => p.pos === pos && ok(p));
-    const top = byPos.slice(0, 48);
-    const cheap = byPos.slice().sort((a, b) => a.cost - b.cost || b.proj - a.proj).slice(0, 10);
-    const seen = new Set();
-    for (const p of [...top, ...cheap]) if (!seen.has(p.id)) { seen.add(p.id); pool.push(p); }
-  }
-  return pool;
-}
-
-function bestXI(squad) {
-  const by = { 1: [], 2: [], 3: [], 4: [] };
-  for (const p of squad) by[p.pos].push(p);
-  for (const k in by) by[k].sort((a, b) => b.proj - a.proj);
-  const pre = {};
-  for (const k in by) {
-    pre[k] = [0];
-    for (const p of by[k]) pre[k].push(pre[k][pre[k].length - 1] + p.proj);
-  }
-  let best = null;
-  for (let d = 3; d <= 5; d++)
-    for (let m = 2; m <= 5; m++) {
-      const f = 10 - d - m;
-      if (f < 1 || f > 3) continue;
-      if (by[2].length < d || by[3].length < m || by[4].length < f) continue;
-      const total = pre[1][1] + pre[2][d] + pre[3][m] + pre[4][f];
-      if (!best || total > best.total) best = { total, d, m, f };
-    }
-  if (!best) return null;
-  const xi = [by[1][0], ...by[2].slice(0, best.d), ...by[3].slice(0, best.m), ...by[4].slice(0, best.f)];
-  const benchGk = by[1][1];
-  const bench = squad.filter((p) => !xi.includes(p) && p !== benchGk).sort((a, b) => b.proj - a.proj);
-  return { xi, bench: [benchGk, ...bench].filter(Boolean), total: best.total, formation: `${best.d}-${best.m}-${best.f}` };
-}
-
-function objective(squad) {
-  const r = bestXI(squad);
-  if (!r) return -1e9;
-  const cap = Math.max(...r.xi.map((p) => p.proj));
-  const benchSum = r.bench.reduce((s, p) => s + p.proj, 0);
-  return r.total + cap + 0.12 * benchSum;
-}
-
-function feasible(squad, budget) {
-  const cost = squad.reduce((s, p) => s + p.cost, 0);
-  if (cost > budget) return false;
-  const clubs = {};
-  for (const p of squad) {
-    clubs[p.team] = (clubs[p.team] || 0) + 1;
-    if (clubs[p.team] > 3) return false;
-  }
-  return true;
-}
-
-function greedySeed(pool, budget, jitter) {
-  // greedy by projection with budget-feasibility lookahead; jitter randomizes
-  // the pick order so annealing restarts explore different basins
-  const byPos = {};
-  for (let pos = 1; pos <= 4; pos++)
-    byPos[pos] = pool.filter((p) => p.pos === pos).sort((a, b) => b.proj - a.proj);
-  if (jitter)
-    for (const pos in byPos)
-      byPos[pos] = byPos[pos].filter(() => Math.random() > 0.25);
-  const squad = [];
-  const clubs = {};
-  const cheapestRest = (needs) => {
-    let sum = 0;
-    for (let pos = 1; pos <= 4; pos++) {
-      const remaining = byPos[pos].filter((p) => !squad.includes(p)).sort((a, b) => a.cost - b.cost);
-      for (let i = 0; i < needs[pos]; i++) sum += remaining[i] ? remaining[i].cost : 999;
-    }
-    return sum;
-  };
-  const needs = { 1: 2, 2: 5, 3: 5, 4: 3 };
-  const order = [];
-  for (let pos = 1; pos <= 4; pos++) for (let i = 0; i < SQUAD_QUOTA[pos]; i++) order.push(pos);
-  // interleave so premium spots spread across positions
-  order.sort(() => 0); // stable; fill GK,GK,DEF... fine for a seed
-  for (const pos of order) {
-    for (const p of byPos[pos]) {
-      if (squad.includes(p)) continue;
-      if ((clubs[p.team] || 0) >= 3) continue;
-      const cost = squad.reduce((s, q) => s + q.cost, 0) + p.cost;
-      needs[pos]--;
-      const restMin = cheapestRest(needs);
-      needs[pos]++;
-      if (cost + restMin - p.cost * 0 <= budget) {
-        squad.push(p);
-        clubs[p.team] = (clubs[p.team] || 0) + 1;
-        needs[pos]--;
-        break;
-      }
-    }
-  }
-  // if seed incomplete (edge case), pad with cheapest legal
-  for (let pos = 1; pos <= 4; pos++) {
-    while (squad.filter((p) => p.pos === pos).length < SQUAD_QUOTA[pos]) {
-      const cand = byPos[pos]
-        .filter((p) => !squad.includes(p) && (clubs[p.team] || 0) < 3)
-        .sort((a, b) => a.cost - b.cost)[0];
-      if (!cand) break;
-      squad.push(cand);
-      clubs[cand.team] = (clubs[cand.team] || 0) + 1;
-    }
-  }
-  return squad;
-}
-
-function optimize() {
-  const budget = Math.round(S.budget * 10);
-  const pool = candidatePool();
-  const byPos = {};
-  for (let pos = 1; pos <= 4; pos++) byPos[pos] = pool.filter((p) => p.pos === pos);
-
-  // simulated annealing with single- and double-swap moves: double swaps let
-  // the search fund a premium upgrade by downgrading elsewhere in one move,
-  // which plain hill-climbing can't do once the bank hits £0
-  const ITERS = 12000;
-  let bestSquad = null, bestScore = -Infinity;
-  for (let restart = 0; restart < 4; restart++) {
-    let squad = greedySeed(pool, budget, restart > 0);
-    if (squad.length !== 15 || !feasible(squad, budget)) continue;
-    let score = objective(squad);
-    let localBest = squad, localBestScore = score;
-    for (let it = 0; it < ITERS; it++) {
-      const T = 1.4 * (1 - it / ITERS) + 0.02;
-      const next = squad.slice();
-      const swaps = Math.random() < 0.35 ? 2 : 1;
-      let ok = true;
-      const touched = new Set();
-      for (let s = 0; s < swaps; s++) {
-        let i;
-        do { i = Math.floor(Math.random() * 15); } while (touched.has(i));
-        touched.add(i);
-        const cands = byPos[next[i].pos];
-        const inn = cands[Math.floor(Math.random() * cands.length)];
-        if (next.includes(inn)) { ok = false; break; }
-        next[i] = inn;
-      }
-      if (!ok || !feasible(next, budget)) continue;
-      const ns = objective(next);
-      const d = ns - score;
-      if (d > 0 || Math.random() < Math.exp(d / T)) {
-        squad = next; score = ns;
-        if (ns > localBestScore) { localBest = squad; localBestScore = ns; }
-      }
-    }
-    if (localBestScore > bestScore) { bestScore = localBestScore; bestSquad = localBest; }
-  }
-  if (!bestSquad) return null;
-  const r = bestXI(bestSquad);
-  const sorted = r.xi.slice().sort((a, b) => b.proj - a.proj);
-  return {
-    squad: bestSquad, ...r,
-    captain: sorted[0], vice: sorted[1],
-    cost: bestSquad.reduce((s, p) => s + p.cost, 0),
-  };
-}
-
-/* ---------------- rendering ---------------- */
-function shirtColor(p) { return TEAM_COLORS[p.teamShort] || '#3a4a38'; }
-
-function playerCard(p, opts = {}) {
-  const cap = opts.captain ? '<div class="badge">C</div>' : opts.vice ? '<div class="badge vice">V</div>' : '';
-  return `<div class="pcard" style="--tc:${shirtColor(p)}; animation-delay:${(opts.idx || 0) * 45}ms">
-    ${cap}
-    <div class="shirt"></div>
-    <div class="nm">${p.name}</div>
-    <div class="meta">${p.teamShort} · £${price(p)}</div>
-    <div class="pts">${fmt1(p.proj)} pts</div>
-  </div>`;
-}
-
-function renderSquad() {
-  const r = S.squad;
-  if (!r) { $('pitch').innerHTML = '<p style="margin:auto;color:var(--ink-dim)">No feasible squad — raise the budget or allow flagged players.</p>'; return; }
-  const rows = { 1: [], 2: [], 3: [], 4: [] };
-  for (const p of r.xi) rows[p.pos].push(p);
-  let idx = 0;
-  $('pitch').innerHTML = [1, 2, 3, 4]
-    .map((pos) => `<div class="prow">${rows[pos].map((p) => playerCard(p, { captain: p === r.captain, vice: p === r.vice, idx: idx++ })).join('')}</div>`)
-    .join('');
-  $('bench').innerHTML =
-    '<div class="bench-label">Bench</div>' + r.bench.map((p, i) => playerCard(p, { idx: i })).join('');
-
-  const xiPts = r.total + r.captain.proj; // captain doubled
-  $('squadStats').innerHTML = `
-    <div class="tile"><div class="v">${fmt1(xiPts)}</div><div class="k">Proj. XI pts (C×2)</div></div>
-    <div class="tile"><div class="v alt">${r.formation}</div><div class="k">Formation</div></div>
-    <div class="tile"><div class="v">£${(r.cost / 10).toFixed(1)}m</div><div class="k">Squad cost</div></div>
-    <div class="tile"><div class="v alt">£${((Math.round(S.budget * 10) - r.cost) / 10).toFixed(1)}m</div><div class="k">In the bank</div></div>`;
-
-  const preseason = !S.boot.events.some((e) => e.finished);
-  const excluded = S.players.filter((p) => p.flagged).length;
-  $('modelNotes').innerHTML = [
-    `Projections cover <b>GW ${S.gwFrom}${S.horizon > 1 ? '–' + Math.min(S.gwFrom + S.horizon - 1, 38) : ''}</b>, summed per real fixture (doubles boost, blanks zero).`,
-    `Captain: <b>${r.captain.name}</b> — highest projection in the XI. Vice: ${r.vice.name}.`,
-    preseason
-      ? `Pre-season mode: model leans on 2025/26 xG/xA, minutes and PPG; new signings & promoted-club players lean on FPL's own expected-points feed.`
-      : `In-season mode: recent form is blended into every projection.`,
-    S.fitOnly
-      ? `${excluded} flagged players (injured/doubtful/suspended) excluded — toggle "Fully fit only" to include them at reduced weight.`
-      : `Flagged players included, weighted by their % chance of playing.`,
-    `Constraints honoured: £${S.budget}m budget, 2 GK / 5 DEF / 5 MID / 3 FWD, max 3 per club.`,
-  ].map((t) => `<li>${t}</li>`).join('');
-}
+/* ---------------- small render helpers ---------------- */
+const shirtColor = (p) => TEAM_COLORS[p.teamShort] || '#3a4a38';
 
 function fixChips(p, n = 5) {
   const chips = p.fixtures.slice(0, n).map((fx) =>
-    `<span class="fx d${fx.diff}">${S.teams.get(fx.opp).short_name}${fx.home ? '' : ' (a)'}</span>`);
+    `<span class="fx d${fx.diff}" title="${S.teams.get(fx.opp).name} · ${fx.home ? 'home' : 'away'} · ${fmt2(fx.mean)} pts">${S.teams.get(fx.opp).short_name}${fx.home ? '' : ' (a)'}</span>`);
   if (!chips.length) chips.push('<span class="fx dblank">BLANK</span>');
   return `<div class="fixchips">${chips.join('')}</div>`;
 }
 
+function setPieceBadges(p) {
+  const out = [];
+  if (p.setPieces.pen === 1) out.push('<span class="sp pen" title="First-choice penalties">P</span>');
+  else if (p.setPieces.pen === 2) out.push('<span class="sp pen2" title="Second-choice penalties">p</span>');
+  if (p.setPieces.ck === 1) out.push('<span class="sp ck" title="First-choice corners">C</span>');
+  if (p.setPieces.fk === 1) out.push('<span class="sp fk" title="First-choice free kicks">F</span>');
+  return out.join('');
+}
+
+function playerCard(p, opts = {}) {
+  const badge = opts.captain ? '<div class="badge">C</div>' : opts.vice ? '<div class="badge vice">V</div>' : '';
+  const gwPts = opts.gwIndex != null ? p.gwMean[opts.gwIndex] : p.proj;
+  return `<div class="pcard" data-pid="${p.id}" style="--tc:${shirtColor(p)}; animation-delay:${(opts.idx || 0) * 40}ms">
+    ${badge}
+    <div class="shirt"></div>
+    <div class="nm">${p.name}${p.flagged ? ' <span class="warn" title="' + (p.news || 'flagged') + '">⚠︎</span>' : ''}</div>
+    <div class="meta">${p.teamShort} · £${price(p)}</div>
+    <div class="pts">${fmt1(gwPts)} pts</div>
+    <div class="mins" title="Expected minutes">${Math.round(p.xMins)}′</div>
+  </div>`;
+}
+
+/* ---------------- squad tab ---------------- */
+function renderGwStrip() {
+  const r = S.result;
+  if (!r || r.error) { $('gwStrip').innerHTML = ''; return; }
+  $('gwStrip').innerHTML = r.plan.map((row, i) => `
+    <button class="gwcard ${i === S.planGw ? 'active' : ''}" data-gw="${i}">
+      <div class="g">GW ${row.gw}</div>
+      <div class="v">${fmt1(row.expected)}</div>
+      <div class="f">${row.formation} · C ${row.captain.name}</div>
+    </button>`).join('');
+  document.querySelectorAll('.gwcard').forEach((b) => b.addEventListener('click', () => {
+    S.planGw = parseInt(b.dataset.gw, 10);
+    renderSquad();
+  }));
+}
+
+function renderSquad() {
+  const r = S.result;
+  if (!r || r.error) {
+    $('pitch').innerHTML = `<p class="empty">${r ? r.error : 'No squad yet.'}</p>`;
+    $('bench').innerHTML = '';
+    $('squadStats').innerHTML = '';
+    $('chipHints').innerHTML = '';
+    return;
+  }
+  const row = r.plan[Math.min(S.planGw, r.plan.length - 1)];
+  const gwIndex = r.plan.indexOf(row);
+  const rows = { 1: [], 2: [], 3: [], 4: [] };
+  for (const p of row.xi) rows[p.pos].push(p);
+  let idx = 0;
+  $('pitch').innerHTML = [1, 2, 3, 4]
+    .map((pos) => `<div class="prow">${rows[pos]
+      .map((p) => playerCard(p, { captain: p === row.captain, vice: p === row.vice, idx: idx++, gwIndex }))
+      .join('')}</div>`)
+    .join('');
+  $('bench').innerHTML = '<div class="bench-label">Bench — in auto-sub order</div>' +
+    row.bench.map((p, i) => playerCard(p, { idx: i, gwIndex })).join('');
+
+  const horizonPts = r.plan.reduce((s, x) => s + x.expected, 0);
+  const bank = Math.round(S.budget * 10) - r.cost;
+  $('squadStats').innerHTML = `
+    <div class="tile"><div class="v">${fmt1(horizonPts)}</div><div class="k">Proj pts, GW ${r.plan[0].gw}–${r.plan[r.plan.length - 1].gw} (C×2)</div></div>
+    <div class="tile"><div class="v alt">${fmt1(row.expected)}</div><div class="k">GW ${row.gw} projection</div></div>
+    <div class="tile"><div class="v">£${(r.cost / 10).toFixed(1)}m</div><div class="k">Squad cost</div></div>
+    <div class="tile"><div class="v alt">£${(bank / 10).toFixed(1)}m</div><div class="k">In the bank</div></div>`;
+
+  const tc = r.chips.tripleCaptain, bb = r.chips.benchBoost;
+  $('chipHints').innerHTML = `
+    <div class="chip-row"><b>Triple Captain</b><span>GW ${tc.gw} · ${tc.captain.name} · +${fmt1(tc.capExtra)} extra</span></div>
+    <div class="chip-row"><b>Bench Boost</b><span>GW ${bb.gw} · bench worth ${fmt1(bb.benchFull)} pts</span></div>
+    <div class="chip-row"><b>Auto-subs</b><span>${fmt1(r.plan.reduce((s, x) => s + x.benchVal, 0))} pts expected from the bench across the horizon</span></div>`;
+
+  renderNotes(row);
+  renderGwStrip();
+  wirePlayerCards();
+}
+
+function renderNotes(row) {
+  const preseason = !S.boot.events.some((e) => e.finished);
+  const excluded = S.model.players.filter((p) => p.flagged).length;
+  const r = S.result;
+  const stackTeams = {};
+  for (const p of row.xi) if (p.pos <= 2) stackTeams[p.teamShort] = (stackTeams[p.teamShort] || 0) + 1;
+  const stacks = Object.entries(stackTeams).filter(([, n]) => n > 1).map(([t, n]) => `${n}× ${t}`);
+  const riskWord = { safe: 'floor-protecting', balanced: 'expectation-maximising', aggressive: 'ceiling-chasing' }[S.risk];
+
+  $('modelNotes').innerHTML = [
+    `Every projection is a full points <b>distribution</b> per fixture — appearance, goals, assists, clean sheets, concessions, saves, defensive contribution, bonus and cards convolved together, mixed over start / cameo / absent minutes branches.`,
+    `Squad chosen by a ${riskWord} search that re-picks the XI, captain and auto-subs <b>separately for each gameweek</b>, so ${r.plan.length > 1 ? 'fixture swings across GW ' + r.plan[0].gw + '–' + r.plan[r.plan.length - 1].gw : 'this gameweek'} are priced properly.`,
+    `Captain <b>${row.captain.name}</b> for GW ${row.gw} (${fmt1(row.captain.gwMean[S.planGw])} pts, ${pct(row.captain.gwHaul[S.planGw])} chance of 10+). Vice ${row.vice ? row.vice.name : '—'}.`,
+    stacks.length ? `Defensive stack: ${stacks.join(', ')} — shared clean-sheet exposure, ${S.risk === 'safe' ? 'kept minimal for a steadier floor' : S.risk === 'aggressive' ? 'deliberate for a higher ceiling' : 'accepted where the points justify it'}.` : `No defensive stack — clean-sheet exposure is spread across clubs.`,
+    S.history
+      ? `Rates blend every past season FPL exposes for a player, each one weighted 55% of the season after it, then shrunk toward the positional league average in proportion to how few minutes back them.`
+      : `Multi-season history unavailable — running on the current bootstrap season only.`,
+    preseason
+      ? `Pre-season: role and minutes come from the club depth chart (last-season minutes, start share, price, ep_next and ownership), not from this season's team news.`
+      : `In-season: 30-day form tilts every projection, and news flags feed straight into the minutes model.`,
+    S.fitOnly
+      ? `${excluded} flagged players excluded — switch off "Fully fit only" to include them weighted by chance of playing.`
+      : `Flagged players included, weighted by their reported chance of playing.`,
+    `Constraints: £${S.budget}m, 2 GK / 5 DEF / 5 MID / 3 FWD, max 3 per club${S.locks.size ? `, ${S.locks.size} locked` : ''}${S.bans.size ? `, ${S.bans.size} excluded` : ''}. ${r.poolSize} candidates searched.`,
+  ].map((t) => `<li>${t}</li>`).join('');
+}
+
+/* ---------------- player rankings ---------------- */
 function renderPlayers() {
-  let list = S.players.filter((p) => p.cost / 10 <= S.maxPrice);
+  let list = S.model.players.filter((p) => p.cost / 10 <= S.maxPrice && p.pStart * 100 >= S.minStart);
   if (S.posFilter) list = list.filter((p) => p.pos === S.posFilter);
   if (S.search) {
     const q = S.search.toLowerCase();
-    list = list.filter((p) => p.name.toLowerCase().includes(q) || p.teamShort.toLowerCase().includes(q) ||
-      S.teams.get(p.team).name.toLowerCase().includes(q));
+    list = list.filter((p) =>
+      p.fullName.toLowerCase().includes(q) || p.name.toLowerCase().includes(q) ||
+      p.teamShort.toLowerCase().includes(q) || p.teamName.toLowerCase().includes(q));
   }
   list = list.slice().sort((a, b) =>
-    S.sortDir === -1
-      ? b[S.sortKey] - a[S.sortKey] || b.proj - a.proj
+    S.sortDir === -1 ? b[S.sortKey] - a[S.sortKey] || b.proj - a.proj
       : a[S.sortKey] - b[S.sortKey] || b.proj - a.proj);
-  $('playerRows').innerHTML = list.slice(0, 120).map((p, i) => `
-    <tr>
+
+  const shown = list.slice(0, 140);
+  $('playerRows').innerHTML = shown.map((p, i) => `
+    <tr data-pid="${p.id}" class="${S.locks.has(p.id) ? 'locked' : ''}${S.bans.has(p.id) ? ' banned' : ''}">
       <td>${i + 1}</td>
-      <td class="left">${p.name}<span class="tm">${p.teamShort}</span>${p.flagged ? ' <span title="flagged">⚠︎</span>' : ''}</td>
+      <td class="left"><span class="pname">${p.name}</span><span class="tm">${p.teamShort}</span>${setPieceBadges(p)}${p.flagged ? ' <span class="warn" title="' + (p.news || 'flagged') + '">⚠︎</span>' : ''}</td>
       <td><span class="posbadge pos${p.pos}">${POS[p.pos]}</span></td>
       <td>£${price(p)}</td>
       <td class="projcell">${fmt1(p.proj)}</td>
       <td>${fmt1(p.perGw)}</td>
-      <td>${fmt1(p.ppg)}</td>
-      <td>${p.xgi90.toFixed(2)}</td>
-      <td>${p.own.toFixed(1)}%</td>
+      <td>${Math.round(p.xMins)}</td>
+      <td>${Math.round(p.pStart * 100)}</td>
+      <td class="up">${fmt1(p.ceiling)}</td>
+      <td class="down">${fmt1(p.floor)}</td>
+      <td>${Math.round(p.pHaul * 100)}</td>
+      <td>${fmt2(p.value)}</td>
+      <td>${p.own.toFixed(1)}</td>
       <td>${fixChips(p)}</td>
+      <td class="pickcell">
+        <button class="mini lock ${S.locks.has(p.id) ? 'on' : ''}" data-act="lock" data-pid="${p.id}" title="Force into the squad">🔒</button>
+        <button class="mini ban ${S.bans.has(p.id) ? 'on' : ''}" data-act="ban" data-pid="${p.id}" title="Exclude from the squad">🚫</button>
+      </td>
     </tr>`).join('');
+  $('playerHint').textContent =
+    `Showing ${shown.length} of ${list.length} matching players. Click any row for the full breakdown — components, fixture-by-fixture lambdas and the points distribution. Lock 🔒 or exclude 🚫 to steer the optimiser, then rebuild.`;
+  wirePlayerRows();
 }
 
+/* ---------------- captaincy ---------------- */
 function renderCaptains() {
-  const pool = S.players.filter((p) => (S.fitOnly ? !p.flagged : true)).slice(0, 10);
-  const max = pool[0] ? pool[0].proj : 1;
-  $('capList').innerHTML = pool.map((p, i) => `
-    <div class="cap-row" style="animation-delay:${i * 60}ms">
+  const gwIdx = Math.min(S.capGw, S.model.gws.length - 1);
+  const pool = S.model.players
+    .filter((p) => (S.fitOnly ? !p.flagged : p.avail > 0.4))
+    .slice()
+    .sort((a, b) => b.gwMean[gwIdx] - a.gwMean[gwIdx])
+    .slice(0, 12);
+  const max = pool[0] ? pool[0].gwMean[gwIdx] : 1;
+  const gw = S.model.gws[gwIdx];
+
+  $('capNote').textContent = `Doubled projections for GW ${gw}, with the chance of a 10+ haul and of a ≤2 blank from the same distribution.`;
+  $('capList').innerHTML = pool.map((p, i) => {
+    const fx = p.fixtures.filter((f) => f.gw === gw);
+    const fxLabel = fx.length
+      ? fx.map((f) => `${S.teams.get(f.opp).short_name}${f.home ? ' (H)' : ' (A)'}`).join(' + ')
+      : 'BLANK';
+    return `
+    <div class="cap-row" data-pid="${p.id}" style="animation-delay:${i * 50}ms">
       <div class="rank">${String(i + 1).padStart(2, '0')}</div>
       <div>
-        <div class="cap-name">${p.name}<span class="tm">${S.teams.get(p.team).name} · ${POS[p.pos]} · £${price(p)}</span></div>
-        <div class="cap-bar"><i style="width:${(p.proj / max) * 100}%"></i></div>
+        <div class="cap-name">${p.name}<span class="tm">${p.teamName} · ${POS[p.pos]} · £${price(p)} · ${fxLabel}</span></div>
+        <div class="cap-bar"><i style="width:${(p.gwMean[gwIdx] / max) * 100}%"></i></div>
+        <div class="cap-sub">
+          <span class="up">haul 10+ ${Math.round(p.gwHaul[gwIdx] * 100)}%</span>
+          <span class="down">blank ≤2 ${Math.round(p.gwBlank[gwIdx] * 100)}%</span>
+          <span>start ${Math.round(p.pStart * 100)}%</span>
+          <span>owned ${p.own.toFixed(1)}%</span>
+        </div>
       </div>
-      <div class="cap-pts"><div class="n">${fmt1(p.proj * 2)}</div><div class="l">as captain</div></div>
-    </div>`).join('');
+      <div class="cap-pts"><div class="n">${fmt1(p.gwMean[gwIdx] * 2)}</div><div class="l">as captain</div></div>
+    </div>`;
+  }).join('');
+  document.querySelectorAll('.cap-row').forEach((el) =>
+    el.addEventListener('click', () => openDrawer(parseInt(el.dataset.pid, 10))));
 }
 
+/* ---------------- teams & fixtures ---------------- */
 function renderFixtures() {
   const gws = [];
   for (let gw = S.gwFrom; gw < S.gwFrom + Math.max(S.horizon, 6) && gw <= 38; gw++) gws.push(gw);
   const rows = [...S.teams.values()].map((t) => {
-    const cells = gws.map((gw) => teamFixtures(t.id, gw));
+    const cells = gws.map((gw) => S.model.teamFixtures(t.id, gw));
     const all = cells.flat();
     const avg = all.length ? all.reduce((s, f) => s + f.diff, 0) / all.length : 5;
-    return { t, cells, avg };
+    return { t, cells, avg, rating: S.model.teamRating.get(t.id) };
   }).sort((a, b) => a.avg - b.avg);
+
   $('fixTable').innerHTML = `
-    <thead><tr><th style="text-align:left;padding-left:16px">Team</th>${gws.map((g) => `<th>GW${g}</th>`).join('')}<th>Avg FDR</th></tr></thead>
-    <tbody>${rows.map(({ t, cells, avg }) => `
+    <thead><tr>
+      <th style="text-align:left;padding-left:16px">Team</th>
+      <th title="Model expected goals scored per match">xGF</th>
+      <th title="Model expected goals conceded per match">xGA</th>
+      ${gws.map((g) => `<th>GW${g}</th>`).join('')}
+      <th>Avg FDR</th>
+    </tr></thead>
+    <tbody>${rows.map(({ t, cells, avg, rating }) => `
       <tr>
-        <td class="teamcell">${t.name}</td>
+        <td class="teamcell">${t.name}${rating.reliability < 0.5 ? ' <span class="tagline" title="Little or no Premier League data — rating leans on FPL difficulty">new</span>' : ''}</td>
+        <td class="rate up">${rating.baseFor.toFixed(2)}</td>
+        <td class="rate down">${rating.baseAgainst.toFixed(2)}</td>
         ${cells.map((fxs) => fxs.length
           ? `<td><div class="fixchips">${fxs.map((fx) => `<span class="fx d${fx.diff}">${S.teams.get(fx.opp).short_name}${fx.home ? '' : ' (a)'}</span>`).join('')}</div></td>`
           : '<td><span class="fx dblank">—</span></td>').join('')}
@@ -453,21 +294,218 @@ function renderFixtures() {
     </tbody>`;
 }
 
+/* ---------------- player drawer ---------------- */
+const COMP_LABELS = {
+  appearance: 'Appearance', goals: 'Goals', assists: 'Assists', cs: 'Clean sheets',
+  conceded: 'Goals conceded', saves: 'Saves', dc: 'Defensive contribution',
+  bonus: 'Bonus', cards: 'Cards',
+};
+
+function histogram(pmf) {
+  if (!pmf) return '';
+  const bars = [];
+  const lo = Math.max(pmf.min, -2);
+  const hi = Math.min(pmf.min + pmf.p.length - 1, Math.max(lo + 34, 18));
+  let peak = 0;
+  for (let v = lo; v <= hi; v++) peak = Math.max(peak, pmf.p[v - pmf.min] || 0);
+  for (let v = lo; v <= hi; v++) {
+    const pr = pmf.p[v - pmf.min] || 0;
+    bars.push(`<div class="hbar" style="height:${peak ? (pr / peak) * 100 : 0}%" title="${v} pts · ${(pr * 100).toFixed(1)}%"></div>`);
+  }
+  return `<div class="hist">${bars.join('')}</div><div class="hist-axis"><span>${lo}</span><span>points over the horizon</span><span>${hi}</span></div>`;
+}
+
+function openDrawer(pid) {
+  const p = byId(pid);
+  if (!p) return;
+  const comps = Object.entries(p.comps).filter(([, v]) => Math.abs(v) > 0.005);
+  const maxAbs = Math.max(...comps.map(([, v]) => Math.abs(v)), 0.1);
+
+  const fixtureRows = p.fixtures.map((fx) => `
+    <tr>
+      <td>GW${fx.gw}</td>
+      <td class="left">${S.teams.get(fx.opp).short_name} ${fx.home ? '(H)' : '(A)'}</td>
+      <td><span class="fx d${fx.diff}">${fx.diff}</span></td>
+      <td>${fx.lamFor.toFixed(2)}</td>
+      <td>${fx.lamAgainst.toFixed(2)}</td>
+      <td>${Math.round(fx.csProb * 100)}%</td>
+      <td class="projcell">${fmt2(fx.mean)}</td>
+    </tr>`).join('') || '<tr><td colspan="7" class="left">No fixtures in this horizon — blank gameweek.</td></tr>';
+
+  $('drawerBody').innerHTML = `
+    <div class="dhead" style="--tc:${shirtColor(p)}">
+      <div class="dshirt"></div>
+      <div>
+        <h2>${p.fullName}</h2>
+        <p>${p.teamName} · <span class="posbadge pos${p.pos}">${POS[p.pos]}</span> · £${price(p)}m · ${p.own.toFixed(1)}% owned ${setPieceBadges(p)}</p>
+        ${p.flagged ? `<p class="warnline">⚠︎ ${p.news || 'Flagged by FPL'}</p>` : ''}
+      </div>
+    </div>
+
+    <div class="dgrid">
+      <div class="dstat"><div class="v">${fmt1(p.proj)}</div><div class="k">Projected pts</div></div>
+      <div class="dstat"><div class="v alt">${fmt1(p.perGw)}</div><div class="k">Per gameweek</div></div>
+      <div class="dstat"><div class="v up">${fmt1(p.ceiling)}</div><div class="k">Ceiling (90th)</div></div>
+      <div class="dstat"><div class="v down">${fmt1(p.floor)}</div><div class="k">Floor (10th)</div></div>
+      <div class="dstat"><div class="v">${Math.round(p.xMins)}′</div><div class="k">Expected minutes</div></div>
+      <div class="dstat"><div class="v">${Math.round(p.pStart * 100)}%</div><div class="k">Starts · depth #${p.depth + 1}</div></div>
+      <div class="dstat"><div class="v">${Math.round(p.pHaul * 100)}%</div><div class="k">Best-GW haul 10+</div></div>
+      <div class="dstat"><div class="v">${fmt2(p.value)}</div><div class="k">Pts per £m</div></div>
+    </div>
+
+    <h3 class="dsec">Where the points come from</h3>
+    <div class="compbars">
+      ${comps.map(([k, v]) => `
+        <div class="crow">
+          <span class="cl">${COMP_LABELS[k] || k}</span>
+          <span class="ctrack"><i class="${v < 0 ? 'neg' : ''}" style="width:${(Math.abs(v) / maxAbs) * 100}%"></i></span>
+          <span class="cv ${v < 0 ? 'down' : ''}">${v > 0 ? '+' : ''}${fmt2(v)}</span>
+        </div>`).join('')}
+    </div>
+
+    <h3 class="dsec">Underlying rates (per 90, shrunk)</h3>
+    <div class="ratesgrid">
+      <div><b>${fmt2(p.xg90)}</b><span>xG</span></div>
+      <div><b>${fmt2(p.xa90)}</b><span>xA</span></div>
+      <div><b>${fmt1(p.dc90)}</b><span>def. actions</span></div>
+      <div><b>${fmt2(p.bonus90)}</b><span>bonus</span></div>
+      <div><b>${fmt1(p.bps90)}</b><span>BPS</span></div>
+      ${p.pos === 1 ? `<div><b>${fmt1(p.saves90)}</b><span>saves</span></div>` : ''}
+      <div><b>${Math.round(p.mins)}</b><span>weighted mins</span></div>
+      <div><b>${p.seasonCount}</b><span>seasons used</span></div>
+    </div>
+
+    <h3 class="dsec">Fixture by fixture</h3>
+    <table class="dtable">
+      <thead><tr><th>GW</th><th class="left">Opp</th><th>FDR</th><th title="Model expected goals for the player's team">xGF</th><th title="Model expected goals against">xGA</th><th>CS</th><th>Pts</th></tr></thead>
+      <tbody>${fixtureRows}</tbody>
+    </table>
+
+    <h3 class="dsec">Points distribution over the horizon</h3>
+    ${p.pmf ? histogram(p.pmf) : '<p class="dnote">Distribution detail is computed for the top 340 projected players.</p>'}
+
+    <div class="dactions">
+      <button class="mini lock ${S.locks.has(p.id) ? 'on' : ''}" data-act="lock" data-pid="${p.id}">🔒 ${S.locks.has(p.id) ? 'Locked in' : 'Lock into squad'}</button>
+      <button class="mini ban ${S.bans.has(p.id) ? 'on' : ''}" data-act="ban" data-pid="${p.id}">🚫 ${S.bans.has(p.id) ? 'Excluded' : 'Exclude'}</button>
+    </div>`;
+
+  $('drawer').hidden = false;
+  $('drawerScrim').hidden = false;
+  requestAnimationFrame(() => $('drawer').classList.add('open'));
+  $('drawerBody').querySelectorAll('[data-act]').forEach((b) =>
+    b.addEventListener('click', () => { togglePick(b.dataset.act, parseInt(b.dataset.pid, 10)); openDrawer(pid); }));
+}
+
+function closeDrawer() {
+  $('drawer').classList.remove('open');
+  setTimeout(() => { $('drawer').hidden = true; $('drawerScrim').hidden = true; }, 220);
+}
+
+/* ---------------- locks & bans ---------------- */
+function togglePick(act, pid) {
+  const set = act === 'lock' ? S.locks : S.bans;
+  const other = act === 'lock' ? S.bans : S.locks;
+  if (set.has(pid)) set.delete(pid);
+  else { set.add(pid); other.delete(pid); }
+  renderPinbar();
+  renderPlayers();
+}
+
+function renderPinbar() {
+  const bar = $('pinbar');
+  if (!S.locks.size && !S.bans.size) { bar.hidden = true; bar.innerHTML = ''; return; }
+  const chip = (pid, kind) => {
+    const p = byId(pid);
+    return `<span class="pin ${kind}">${kind === 'lock' ? '🔒' : '🚫'} ${p ? p.name : pid}<button data-act="${kind}" data-pid="${pid}" aria-label="remove">✕</button></span>`;
+  };
+  bar.hidden = false;
+  bar.innerHTML =
+    `<span class="pin-label">Constraints</span>` +
+    [...S.locks].map((id) => chip(id, 'lock')).join('') +
+    [...S.bans].map((id) => chip(id, 'ban')).join('') +
+    `<button class="pin-apply" id="pinApply">Rebuild with these</button>
+     <button class="pin-clear" id="pinClear">Clear</button>`;
+  bar.querySelectorAll('[data-act]').forEach((b) =>
+    b.addEventListener('click', () => togglePick(b.dataset.act, parseInt(b.dataset.pid, 10))));
+  $('pinApply').addEventListener('click', () => {
+    document.querySelector('.tab[data-tab="squad"]').click();   // show them what changed
+    rebuildSquadOnly();
+  });
+  $('pinClear').addEventListener('click', () => { S.locks.clear(); S.bans.clear(); renderPinbar(); renderPlayers(); });
+}
+
+/* ---------------- wiring ---------------- */
+function wirePlayerCards() {
+  document.querySelectorAll('.pcard[data-pid]').forEach((el) =>
+    el.addEventListener('click', () => openDrawer(parseInt(el.dataset.pid, 10))));
+}
+function wirePlayerRows() {
+  $('playerRows').querySelectorAll('tr[data-pid]').forEach((tr) => {
+    tr.addEventListener('click', (e) => {
+      if (e.target.closest('[data-act]')) return;
+      openDrawer(parseInt(tr.dataset.pid, 10));
+    });
+  });
+  $('playerRows').querySelectorAll('[data-act]').forEach((b) =>
+    b.addEventListener('click', () => togglePick(b.dataset.act, parseInt(b.dataset.pid, 10))));
+}
+
 /* ---------------- orchestration ---------------- */
-function rebuild() {
+function readControls() {
+  S.gwFrom = parseInt($('gwFrom').value, 10);
+  S.horizon = parseInt($('horizon').value, 10);
+  S.budget = parseFloat($('budget').value) || 100;
+  S.risk = $('risk').value;
+  S.tilt = parseInt($('tilt').value, 10) / 100;
+}
+
+function runOptimizer() {
+  S.result = Optimizer.optimize({
+    players: S.model.players,
+    gws: S.model.gws,
+    budget: S.budget,
+    risk: S.risk,
+    ownershipTilt: S.tilt,
+    fitOnly: S.fitOnly,
+    locks: S.locks,
+    bans: S.bans,
+  });
+  S.planGw = 0;
+}
+
+function withSpinner(msg, work) {
   $('loading').classList.add('show');
-  $('loadingMsg').textContent = 'Scoring 500+ players & optimizing squad…';
+  $('loadingMsg').textContent = msg;
   document.querySelectorAll('.tabpane').forEach((el) => el.classList.remove('active'));
   requestAnimationFrame(() => setTimeout(() => {
-    S.gwFrom = parseInt($('gwFrom').value, 10);
-    S.horizon = parseInt($('horizon').value, 10);
-    S.budget = parseFloat($('budget').value) || 100;
-    buildModel();
-    S.squad = optimize();
-    renderSquad(); renderPlayers(); renderCaptains(); renderFixtures();
+    work();
     $('loading').classList.remove('show');
     document.querySelector('.tab.active').click();
   }, 30));
+}
+
+function rebuild() {
+  withSpinner('Building distributions for 550+ players & optimising…', () => {
+    readControls();
+    const t0 = performance.now();
+    S.model = Engine.build({
+      boot: S.boot, fixtures: S.fixtures, history: S.history,
+      teams: S.teams, gwFrom: S.gwFrom, horizon: S.horizon,
+    });
+    S.capGw = 0;
+    $('capGw').innerHTML = S.model.gws.map((g, i) => `<option value="${i}">GW ${g}</option>`).join('');
+    runOptimizer();
+    console.log(`PitchIQ · model+optimiser in ${(performance.now() - t0).toFixed(0)}ms`);
+    renderSquad(); renderPlayers(); renderCaptains(); renderFixtures(); renderPinbar();
+  });
+}
+
+function rebuildSquadOnly() {
+  withSpinner('Re-optimising squad…', () => {
+    readControls();
+    runOptimizer();
+    renderSquad();
+  });
 }
 
 function wire() {
@@ -478,15 +516,20 @@ function wire() {
   $('rebuild').addEventListener('click', rebuild);
   $('gwFrom').addEventListener('change', rebuild);
   $('horizon').addEventListener('change', rebuild);
+  $('risk').addEventListener('change', rebuildSquadOnly);
+  $('tilt').addEventListener('change', rebuildSquadOnly);
+  $('budget').addEventListener('change', rebuildSquadOnly);
   $('fitOnly').addEventListener('click', () => {
     const b = $('fitOnly');
     b.classList.toggle('on');
     S.fitOnly = b.classList.contains('on');
     b.setAttribute('aria-checked', S.fitOnly);
-    rebuild();
+    rebuildSquadOnly();
   });
+  $('capGw').addEventListener('change', (e) => { S.capGw = parseInt(e.target.value, 10); renderCaptains(); });
   $('playerSearch').addEventListener('input', (e) => { S.search = e.target.value; renderPlayers(); });
   $('maxPrice').addEventListener('input', (e) => { S.maxPrice = parseFloat(e.target.value) || 16; renderPlayers(); });
+  $('minStart').addEventListener('input', (e) => { S.minStart = parseFloat(e.target.value) || 0; renderPlayers(); });
   document.querySelectorAll('.pf').forEach((btn) => btn.addEventListener('click', () => {
     document.querySelectorAll('.pf').forEach((b) => b.classList.toggle('active', b === btn));
     S.posFilter = parseInt(btn.dataset.pos, 10);
@@ -501,6 +544,9 @@ function wire() {
     });
     renderPlayers();
   }));
+  $('drawerClose').addEventListener('click', closeDrawer);
+  $('drawerScrim').addEventListener('click', closeDrawer);
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeDrawer(); });
 }
 
 (async function main() {
